@@ -175,6 +175,7 @@ struct ChatRequest {
     std::string prompt_text;
     std::vector<std::string> stop;
     uint32_t max_tokens = 64;
+    bool answer_open = false;
     bool chat = true;
     bool tools = false;  // tool schemas were rendered: parse <tool_call> blocks in the output
     std::vector<std::string> declared_tools;
@@ -459,7 +460,10 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     }
                 }
                 req.prompt_text = (*renderer)(msgs, req.tools ? tools : nullptr, kw);
-                if (!req.thinking) req.prompt_text += serve_options().think_off;
+                if (!req.thinking) {
+                    req.answer_open = !req.tools && serve_options().think_off == "<|message_model|><|content_text|>";
+                    req.prompt_text += serve_options().think_off;
+                }
                 req.ok = true;
                 return req;
             }
@@ -873,7 +877,7 @@ inline std::vector<uint32_t> prepare(const tqllm::Tokenizer & tokenizer, const C
                                      DecodeResult & result, uint32_t & count, PreparedImages * images = nullptr) {
     auto prompt = tokenizer.encode(req.prompt_text);
     // MiniMax M3 conditions every sequence on its beginning-of-document token (the chat template's first token); a raw
-    // completion without it degenerates from the first token ("def f():" -> "   二:\n   2:\n ..."), so it is added
+    // completion without it degenerates from the first token ("def f():" -> "   ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¤ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚ÂºÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢:\n   2:\n ..."), so it is added
     if (!req.chat) {
         const uint32_t bod = tokenizer.special_id("]~!b[");
         if (bod != ~0u && (prompt.empty() || prompt.front() != bod)) prompt.insert(prompt.begin(), bod);
@@ -962,14 +966,33 @@ inline bool split_inkling_tools(const tqllm::Tokenizer & tokenizer, const ChatRe
     return true;
 }
 
+class AnswerBoundary {
+public:
+    AnswerBoundary(const tqllm::Tokenizer &tok, const ChatRequest &req)
+        : tags(tok), active(req.answer_open && !req.ignore_eos && tags.enabled()) {}
+    bool take(uint32_t id) {
+        if (id == tags.thinking) active = false;
+        return active && id == tags.end;
+    }
+    bool reached(const std::vector<uint32_t> &ids) {
+        while (active && scanned < ids.size()) if (take(ids[scanned++])) return true;
+        return false;
+    }
+private:
+    InklingTokens tags;
+    bool active;
+    size_t scanned = 0;
+};
+
 inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, const std::vector<uint32_t> & gen,
                    DecodeResult & result) {
     {
         std::vector<uint32_t> output;
         result.finish_reason = "length";
+        AnswerBoundary boundary(tokenizer, req);
         for (const uint32_t tok : gen) {
             ++result.completion_tokens;
-            if (tokenizer.is_eog(tok)) {
+            if (boundary.take(tok) || tokenizer.is_eog(tok)) {
                 if (req.ignore_eos) continue;  // counted, not printed; decoding goes on to max_tokens
                 result.finish_reason = "stop";
                 break;
@@ -1016,11 +1039,12 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         model.spec_begin(prompt, count, draft_length(model.native_mtp())); }
         if (req.observation) req.observation->decoding();
         RepeatGuard guard;
-        InklingBudget budget(tokenizer, req);
+        AnswerBoundary boundary(tokenizer, req);
+    InklingBudget budget(tokenizer, req);
         while (!(result.hit_thinking_budget = budget.limit() && budget.reached(model.spec_tokens(0))) && model.spec_advance()) {
             const auto & ids = model.spec_tokens(0);  // used before the next advance only
             if (req.observation) req.observation->tokens(static_cast<uint32_t>(ids.size()));
-            if (guard.check(ids)) break;
+            if (guard.check(ids) || boundary.reached(ids)) break;
         }
         uint64_t st[5] = {};
         auto generated = model.spec_finish(st);
@@ -1045,9 +1069,10 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     std::vector<uint32_t> output;
     output.reserve(count);
     RepeatGuard guard;
+    AnswerBoundary plain_boundary(tokenizer, req);
     for (uint32_t i = 0; i < count; ++i) {
         ++result.completion_tokens;
-        if (tokenizer.is_eog(next) && !req.ignore_eos) {
+        if (plain_boundary.take(next) || (tokenizer.is_eog(next) && !req.ignore_eos)) {
             result.finish_reason = "stop";
             break;
         }
@@ -1333,6 +1358,7 @@ private:
     }
     void take(uint32_t t) {  // the same token handling as finish(): stop at EOS, split reasoning at </think>
         if (done_) return;
+        if (stream_boundary_.take(t)) { done_ = true; return; }
         if (tok_.is_eog(t)) {if (!req_.ignore_eos) done_ = true; return;}  // ignore_eos: counted, not printed
         if (native_tools_) {
             if (tags_.advance(t, channel_) || stop_at_ != std::string::npos) return;
@@ -1437,6 +1463,7 @@ private:
     Send send_;
     std::string created_, sr_, sc_;
     InklingTokens tags_;
+    AnswerBoundary stream_boundary_{tok_, req_};
     bool native_tools_;
     InklingChannel channel_;
     size_t hold_ = 0, seen_ = 0;
@@ -1482,6 +1509,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
         model.spec_begin(prompt, count, draft_length(model.native_mtp())); }
     if (req.observation) req.observation->decoding();
     RepeatGuard guard;
+    AnswerBoundary boundary(tokenizer, req);
     InklingBudget budget(tokenizer, req);
     send_first();
     while (live && !(result.hit_thinking_budget = budget.limit() && budget.reached(model.spec_tokens(0))) && model.spec_advance()) {
@@ -1490,6 +1518,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
         if (guard.check(ids)) break;
         if ((result.hit_thinking_budget = budget.reached(ids))) break;
         if (!on_tokens(ids)) { if (req.observation) req.observation->finish("cancelled"); break; }
+        if (boundary.reached(ids)) break;
     }
     uint64_t st[5] = {};
     auto generated = model.spec_finish(st);
