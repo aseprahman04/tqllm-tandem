@@ -60,6 +60,10 @@ bool Model::native_mtp() const { return impl_->e->native_mtp(); }
 std::string Model::fit_note() const { return impl_->e->note; }
 void Model::select_slot(int slot) { impl_->e->select_slot(slot); }
 void Model::set_prompt_images(const std::vector<PromptImage> & images) { impl_->e->set_prompt_images(images); }
+std::string Model::encode_images(const std::vector<std::vector<uint8_t>> & images, std::vector<std::vector<float>> & rows,
+                                 std::vector<std::pair<int, int>> & grid) {
+    return impl_->e->encode_images(images, rows, grid);
+}
 void Model::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft) {
     impl_->e->spec_begin(prompt, count, draft);
 }

@@ -20,6 +20,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace basalt::models::inkling2 {
 std::unique_ptr<model::ModelAdapter> make_adapter();
@@ -49,6 +50,7 @@ public:
         basalt::model::LoadRequest load;
         load.paths = {path};
         load.max_context = ctx;
+        load.vision = options.vision;
         load.draft = options.native_mtp;
         if (load.draft) {
             basalt::core::ModelFile file;
@@ -115,6 +117,7 @@ public:
         note = "Inkling pack, Basalt CUDA in-process, KV " + load.kv;
         if (has_drafter()) note += drafter_ == Drafter::DFlash2 ? ", DFlash2" : ", DSpark";
         if (sampled_draft_) note += " (sampled verification)";
+        if (load.vision) note += ", vision";
         for (int i = 0; i < count; ++i) note += "; " + started_.model->gpu_report(i);
     }
 
@@ -148,7 +151,27 @@ public:
         const auto it = checkpoints_.upper_bound(uint32_t(mismatch.first - ids.begin()));
         return it == checkpoints_.begin() ? 0 : std::prev(it)->first;
     }
-    void spec_abort(int) override { checkpoints_.clear(); previous_.clear(); }
+    void spec_abort(int) override { checkpoints_.clear(); previous_.clear(); images_.clear(); }
+    // --vision: the pack's encoder makes host rows, one per 40 x 40 pixel cell; its memory goes back after the last picture.
+    std::string encode_images(const std::vector<std::vector<uint8_t>> &files, std::vector<std::vector<float>> &rows,
+                              std::vector<std::pair<int, int>> &grid) override {
+        check_cuda(cudaSetDevice(0));
+        rows.assign(files.size(), {});
+        grid.assign(files.size(), {});
+        std::string error;
+        for (size_t i = 0; i < files.size() && error.empty(); ++i) {
+            int n = 0;
+            basalt::model::ImageGrid g;
+            const auto r = session().encode_image(files[i].data(), files[i].size(), rows[i], n, g);
+            if (!r.ok()) error = r.message;
+            else if (n != g.nx * g.ny) error = "Inkling image rows do not match their grid";
+            grid[i] = {g.nx, g.ny};
+        }
+        session().images_done();
+        return error;
+    }
+    // Rows are host FP32 (encode_images), not device memory.
+    void set_prompt_images(const std::vector<PromptImage> &images) override { images_ = images; }
     void spec_begin(const std::vector<uint32_t> &ids, uint32_t count, int draft_count) override {
         const nvtx3::scoped_range range{"Inkling prefill and first token"};
         if (ids.empty() || uint64_t(ids.size()) + count > capacity_)
@@ -166,6 +189,10 @@ public:
         steps_ = drafted_ = accepted_ = 0;
         limit_ = count;
         const uint32_t tail = uint32_t(ids.size() - 1);
+        // A picture's pad tokens do not identify it: a prompt with pictures neither reuses nor saves checkpoints.
+        const auto images = std::exchange(images_, {});
+        const bool cache = cache_ && images.empty();
+        if (!images.empty()) { checkpoints_.clear(); previous_.clear(); }
         const uint32_t reused = prefix_reuse(0, ids);
         uint32_t pos = reused;
         try {
@@ -173,7 +200,7 @@ public:
             checkpoints_.erase(checkpoints_.upper_bound(reused), checkpoints_.end());
             // Save a long reference turn before the reply framing can diverge on compaction.
             uint32_t reference_end = 0, user_start = 0, longest = 0;
-            for (uint32_t i = 0; cache_ && i < tail; ++i) {
+            for (uint32_t i = 0; cache && i < tail; ++i) {
                 if (ids[i] == user_token_) user_start = i + 1;
                 if (user_start && ids[i] == end_message_) {
                     const uint32_t length = i + 1 - user_start;
@@ -195,8 +222,26 @@ public:
                 lookup_->reset();
                 lookup_->append(input.data(), input.size());
             }
+            // Text up to each picture, then its rows in place of its pad tokens (Basalt's order); the rest below.
+            for (const auto &image : images) {
+                const uint32_t rows = uint32_t(image.nx) * uint32_t(image.ny);
+                if (image.at < pos || rows == 0 || uint64_t(image.at) + rows > tail)
+                    throw std::invalid_argument("Inkling image placeholders out of order or past the prompt");
+                if (image.at > pos) {
+                    basalt::model::PrefillRequest r;
+                    r.tokens = input.data() + pos;
+                    r.pos = pos;
+                    r.n_tokens = int(image.at - pos);
+                    r.total_tokens = int(tail - pos);
+                    r.more = true;
+                    r.rows_after = 0;
+                    require(session().prefill_chunk(r));
+                }
+                require(session().prefill_embeddings(image.emb, int(rows), image.at, {image.nx, image.ny}));
+                pos = image.at + rows;
+            }
             while (pos < tail) {
-                uint32_t end = cache_ ? std::min(tail, (pos / stride + 1) * stride) : tail;
+                uint32_t end = cache ? std::min(tail, (pos / stride + 1) * stride) : tail;
                 if (pos < reference_end) end = std::min(end, reference_end);
                 basalt::model::PrefillRequest r;
                 r.tokens = input.data() + pos;
@@ -209,10 +254,10 @@ public:
                 if (prefill_observer) r.progress = [&](int n){ prefill_observer(pos + n, uint32_t(ids.size()), reused); };
                 require(session().prefill_chunk(r));
                 pos = end;
-                if (cache_) transfer(pos, true);
+                if (cache) transfer(pos, true);
             }
             session().end_prompt();
-            if (cache_) previous_ = ids;
+            if (cache) previous_ = ids;
             next_pos_ = tail;
             if (count) output_.push_back(pick(input.back()));
             if (lookup_ && count) lookup_->append(int32_t(output_.back()));
@@ -367,6 +412,7 @@ private:
     basalt::kernels::SamplerParams sampling_;
     std::vector<uint32_t> previous_, output_;
     std::map<uint32_t, std::vector<uint8_t>> checkpoints_;
+    std::vector<PromptImage> images_;
     uint32_t user_token_, end_message_;
     uint32_t capacity_, limit_ = 0, next_pos_ = 0;
     bool cache_, ignore_eos_ = false;

@@ -64,6 +64,9 @@ public:
         const float * emb;
     };
     void set_prompt_images(const std::vector<PromptImage> & images);
+    // Engine-owned image encoder (Inkling pack --vision): host FP32 rows and the nx, ny grid of each picture; "" or the error.
+    std::string encode_images(const std::vector<std::vector<uint8_t>> & images, std::vector<std::vector<float>> & rows,
+                              std::vector<std::pair<int, int>> & grid);
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft);
     bool spec_advance();  // one draft + verify step; false once done
     // Batched step: one verify pass over all listed slots (weights read once); done[i] = slot slots[i] finished.

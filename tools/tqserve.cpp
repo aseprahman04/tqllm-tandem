@@ -531,6 +531,15 @@ int main(int argc, char ** argv) {
 #endif
         const uint32_t slot_context = model_ptr->context();  // the memory fit may have halved it
         tqllm::Model & model = *model_ptr;
+        if (engine.vision) {  // --vision: the engine's own encoder (Inkling pack); the template's <|content_image|> + pad per picture
+            if (!mmproj.empty()) throw std::invalid_argument("--vision and --mmproj are exclusive");
+            const auto start = tokenizer.encode("<|content_image|>"), pad = tokenizer.encode("<|unused_200054|>");
+            if (start.size() != 1 || pad.size() != 1) throw std::runtime_error("--vision needs the Inkling tokenizer");
+            vis.start_id = start[0];
+            vis.pad_id = pad[0];
+            vis.engine_encode = [&model](const auto & files, auto & rows, auto & grid) { return model.encode_images(files, rows, grid); };
+            tqserve::vision() = &vis;
+        }
         {  // --lora: request defaults (ids in load order)
             auto & ld = tqserve::lora_defaults();
             ld.paths = engine.lora;

@@ -150,6 +150,7 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
     else if (a == "--lora-scale") o.lora_scale = std::stof(value());
     else if (a == "--lora-init-without-apply") o.lora_init_without_apply = true;
     else if (a == "--mtp") o.native_mtp = true;
+    else if (a == "--vision") o.vision = true;
     else if (a == "--draft-window") o.draft_window = count(0);
     else if (a == "--draft-retrieve") o.draft_retrieve = count(0);
     else if (a == "--no-tree") o.tree = false;

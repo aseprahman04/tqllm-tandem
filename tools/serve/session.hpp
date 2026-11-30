@@ -779,6 +779,10 @@ struct Vision {
 #endif
     std::mutex mu;
     uint32_t pad_id = 0;  // <|image_pad|>
+    // The engine's own encoder (Inkling pack --vision) instead of `enc`: host rows, the pad after `start_id`.
+    std::function<std::string(const std::vector<std::vector<uint8_t>> &, std::vector<std::vector<float>> &,
+                              std::vector<std::pair<int, int>> &)> engine_encode;
+    uint32_t start_id = ~0u;  // <|content_image|>: only a pad right after it is a picture
 };
 inline Vision *& vision() {
     static Vision * v = nullptr;
@@ -827,32 +831,52 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
     if (!v) return "this server has no vision encoder (start tqserve with --mmproj)";
     std::vector<size_t> pads;
     for (size_t i = 0; i < prompt.size(); ++i)
-        if (prompt[i] == v->pad_id) pads.push_back(i);
+        if (prompt[i] == v->pad_id && (v->start_id == ~0u || (i > 0 && prompt[i - 1] == v->start_id))) pads.push_back(i);
     if (pads.size() != req.images.size()) return "image placeholders in the text do not match the images";
-    struct Enc { int nx, ny; float * d; };
+    struct Enc { int nx, ny; const float * d; };
     std::vector<Enc> enc;
-    auto owned = std::make_shared<std::vector<float *>>();
-    images.mem = std::shared_ptr<void>(owned.get(), [owned](void *) {
-        for (float * p : *owned) cudaFree(p);
-    });
-    {
-        std::lock_guard<std::mutex> lock(v->mu);
+    if (v->engine_encode) {  // the engine encodes; its host rows stay here until the job ends
+        std::vector<std::vector<uint8_t>> files;
         for (const auto & url : req.images) {
             const auto comma = url.find(',');
             if (url.rfind("data:", 0) != 0 || comma == std::string::npos || url.find(";base64") > comma)
                 return "image_url must be a base64 data: URI";
-            std::vector<uint8_t> bytes, rgb;
-            int w = 0, h = 0, nx = 0, ny = 0;
-            if (!base64_decode(url, comma + 1, bytes) || !tqllm::decode_image(bytes.data(), bytes.size(), rgb, w, h))
-                return "cannot decode image";
-            const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny);
-            const size_t n = size_t(nx) * size_t(ny) * size_t(v->enc->embd());
-            float * d = nullptr;
-            if (cudaMalloc(&d, n * sizeof(float)) != cudaSuccess) return "out of device memory for image embeddings";
-            owned->push_back(d);
-            cudaMemcpyAsync(d, e, n * sizeof(float), cudaMemcpyDeviceToDevice, v->stream);
-            if (cudaStreamSynchronize(v->stream) != cudaSuccess) return "vision encoder failed";
-            enc.push_back({nx, ny, d});
+            files.emplace_back();
+            if (!base64_decode(url, comma + 1, files.back())) return "cannot decode image";
+        }
+        auto rows = std::make_shared<std::vector<std::vector<float>>>();
+        std::vector<std::pair<int, int>> grid;
+        {
+            std::lock_guard<std::mutex> lock(v->mu);
+            if (auto e = v->engine_encode(files, *rows, grid); !e.empty()) return e;
+        }
+        if (rows->size() != files.size() || grid.size() != files.size()) return "vision encoder failed";
+        images.mem = rows;
+        for (size_t k = 0; k < files.size(); ++k) enc.push_back({grid[k].first, grid[k].second, (*rows)[k].data()});
+    } else {
+        auto owned = std::make_shared<std::vector<float *>>();
+        images.mem = std::shared_ptr<void>(owned.get(), [owned](void *) {
+            for (float * p : *owned) cudaFree(p);
+        });
+        {
+            std::lock_guard<std::mutex> lock(v->mu);
+            for (const auto & url : req.images) {
+                const auto comma = url.find(',');
+                if (url.rfind("data:", 0) != 0 || comma == std::string::npos || url.find(";base64") > comma)
+                    return "image_url must be a base64 data: URI";
+                std::vector<uint8_t> bytes, rgb;
+                int w = 0, h = 0, nx = 0, ny = 0;
+                if (!base64_decode(url, comma + 1, bytes) || !tqllm::decode_image(bytes.data(), bytes.size(), rgb, w, h))
+                    return "cannot decode image";
+                const float * e = v->enc->encode(v->enc->preprocess(rgb.data(), w, h), nx, ny);
+                const size_t n = size_t(nx) * size_t(ny) * size_t(v->enc->embd());
+                float * d = nullptr;
+                if (cudaMalloc(&d, n * sizeof(float)) != cudaSuccess) return "out of device memory for image embeddings";
+                owned->push_back(d);
+                cudaMemcpyAsync(d, e, n * sizeof(float), cudaMemcpyDeviceToDevice, v->stream);
+                if (cudaStreamSynchronize(v->stream) != cudaSuccess) return "vision encoder failed";
+                enc.push_back({nx, ny, d});
+            }
         }
     }
     std::vector<uint32_t> out;

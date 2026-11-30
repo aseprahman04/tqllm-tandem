@@ -82,6 +82,12 @@ struct Engine {
     virtual void set_prompt_images(const std::vector<PromptImage> &) {
         throw std::runtime_error("this model does not take images");
     }
+    // Engines with their own image encoder (Inkling pack, --vision): each picture's encoded file bytes to host FP32 rows
+    // [nx * ny][hidden]; the encoder's memory is given back before it returns. Empty string: done, else the error.
+    virtual std::string encode_images(const std::vector<std::vector<uint8_t>> &, std::vector<std::vector<float>> &,
+                                      std::vector<std::pair<int, int>> &) {
+        return "this model has no image encoder of its own";
+    }
     // Batched step over n slots (each begun with spec_begin): one verify pass for all of them; done[i] = finished.
     virtual void spec_step(const int *, int, bool *) {
         throw std::runtime_error("batched speculative decoding not supported for this model");
