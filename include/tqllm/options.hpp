@@ -43,6 +43,8 @@ struct EngineOptions {
                                // rows go rank to rank (exact; capacity: two GPUs hold one model). docs/steering plans multi-gpu
     bool split_experts = false; // --split experts (with --tp-rank, Flash-Next): while rank 1 has no request of its own it computes
                                 // the experts e % 2 == 1 of rank 0's decode forwards (exact: same kernels, combine in one-box order)
+    bool split_tensor = false; // --split tp (Inkling pack, two local GPUs): both GPUs run every layer, each with half of every
+                               // layer's experts; one exchange of the experts' partial sums per layer visit (Basalt --gpu-mode tensor)
     int split_at = -1;         // --split-at N: first layer of rank 1 (-1: half the layers)
     std::vector<std::string> plugins;          // --plugin PATH (repeatable): weight-format plugins, CUDA builds (docs/guides/plugins.md)
     std::vector<std::string> inexact_patches;  // set by the plugin loader: applied patches not byte-identical to the built-in

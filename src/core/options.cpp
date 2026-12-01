@@ -135,7 +135,8 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
         const std::string v = value();
         if (v == "layer") o.split_layers = true;
         else if (v == "experts") o.split_experts = true;
-        else throw std::invalid_argument("--split: layer or experts");
+        else if (v == "tp") o.split_tensor = true;
+        else throw std::invalid_argument("--split: layer, experts or tp");
     }
     else if (a == "--split-at") o.split_at = std::stoi(value());
     else if (a == "--tp-port") o.tp_port = std::stoi(value());
