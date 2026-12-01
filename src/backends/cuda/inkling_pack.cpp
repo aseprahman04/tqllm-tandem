@@ -104,8 +104,8 @@ public:
             throw std::invalid_argument("Inkling expert split requires two local GPUs and no layer cut");
         if (options.split_at != -1 && (count != 2 || options.split_at < 1 || options.split_at >= 24))
             throw std::invalid_argument("Inkling --split-at requires two GPUs and a layer boundary from 1 to 23");
-        if (options.split_tensor && (count != 2 || options.split_experts || options.split_layers || options.split_at != -1 || options.vision))
-            throw std::invalid_argument("Inkling --split tp requires two local GPUs, no --split-at and no --vision");
+        if (options.split_tensor && (count != 2 || options.split_experts || options.split_layers || options.split_at != -1))
+            throw std::invalid_argument("Inkling --split tp requires two local GPUs and no --split-at");
         if (count == 2) {
             load.gpus.mode = options.split_tensor ? basalt::program::GpuMode::Tensor
                            : options.split_experts ? basalt::program::GpuMode::Peer : basalt::program::GpuMode::Split;
