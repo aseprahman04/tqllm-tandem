@@ -115,6 +115,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     for (auto & a : f.arg_store) f.argv.push_back(a.data());
     f.fixtures = std::make_unique<Fixtures>();
     f.cp = std::make_unique<Checkpoint>(int(f.argv.size()), f.argv.data()); require(f.cp->has_mtp, "Flash-Next needs embedded MTP or an mtp file");
+    if (const char *mode = std::getenv("TQFN_Q8_REFERENCE"); mode && std::string(mode) == "1")
+        f.cp->cpu_q8_projection = true;
     f.cp->resident = true; f.cp->reclaim_expert_pages=f.cold_reclaim_hot; f.cp->run = options;
     { int dev = 0, um = 0; cudaGetDevice(&dev);
       f.cp->run.unified_memory = cudaDeviceGetAttribute(&um, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) == cudaSuccess && um; }

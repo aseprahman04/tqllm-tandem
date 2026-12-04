@@ -636,12 +636,12 @@ public:
             const __half * xp = shared ? half_ : x.p;
             if (shared) {
             } else if (cpu_q8_projection) {
-                if (cols % 256 == 0 && t.type != GGML_IQ4_NL && !round32_gpu_side(name)) tqllm_cuda::gsq_q8k_round_h(input, x.p, x.count, nullptr);
+                if (cols % 256 == 0 && t.type != GGML_Q8_0 && t.type != GGML_IQ4_NL && !round32_gpu_side(name)) tqllm_cuda::gsq_q8k_round_h(input, x.p, x.count, nullptr);
                 else tqllm_cuda::gsq_q8_round_h(input, x.p, x.count, nullptr);
                 if (validate_gsq_round) {
                     std::vector<float> values(x.count);
                     ck(cudaMemcpy(values.data(), input, values.size() * sizeof(float), cudaMemcpyDeviceToHost));
-                    validate_round(x, std::move(values), cols % 256 == 0 && t.type != GGML_IQ4_NL, name);
+                    validate_round(x, std::move(values), cols % 256 == 0 && t.type != GGML_Q8_0 && t.type != GGML_IQ4_NL, name);
                 }
             } else {
                 tqllm_cuda::vis_f32_to_h(input, x.p, int64_t(x.count), nullptr);
