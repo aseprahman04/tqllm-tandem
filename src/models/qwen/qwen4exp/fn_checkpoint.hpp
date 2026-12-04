@@ -185,7 +185,19 @@ public:
                 attention_dim = int(metadata.num("qwen4exp.attention.key_length"));
                 rotary = int(metadata.num("qwen4exp.rope.dimension_count"));
                 theta = float(metadata.num("qwen4exp.rope.freq_base"));
+                has_mtp = metadata.num("qwen4exp.nextn_predict_layers", 0) == 1;
             } else if (metadata.has("general.architecture")) require(qwen4exp_config(metadata) == config, "shard architecture differs");
+            for (int layer = 0; layer <= config.layers; ++layer) {
+                const auto prefix = "blk." + std::to_string(layer) + ".";
+                const uint64_t value_width = uint64_t(value_heads) * state_dim;
+                file->split_projection(prefix, "attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight",
+                                       config.hidden, 2 * uint64_t(key_heads) * state_dim + value_width, value_width);
+                file->split_projection(prefix, "ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight",
+                                       config.hidden, value_heads, value_heads);
+                for (const char * hc : {"hc_attn_", "hc_ffn_"})
+                    file->split_projection(prefix + hc, "down_inject.weight", "down.weight", "inject.weight",
+                                           uint64_t(config.hidden) * config.hc, config.hc_low_rank, config.hc);
+            }
             require(metadata.num("split.count", 1) == expected, "shard count differs");
             const int part = int(metadata.num("split.no", 0));
             require(part >= 0 && part < expected && parts.insert(part).second, "invalid shard ID");

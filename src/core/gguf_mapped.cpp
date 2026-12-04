@@ -56,6 +56,28 @@ std::unique_ptr<MappedGguf> MappedGguf::raw(const std::string & path) {
     return std::unique_ptr<MappedGguf>(new MappedGguf(path, Raw{}));
 }
 MappedGguf::~MappedGguf() = default;
+
+void MappedGguf::split_projection(const std::string & prefix, const char * merged, const char * first,
+                                  const char * second, uint64_t columns, uint64_t first_rows, uint64_t second_rows) {
+    const auto found = file_.tensors.find(prefix + merged);
+    if (folder_ || found == file_.tensors.end()) return;
+    const auto & original = found->second;
+    if (!first_rows || !second_rows || original.ne.size() != 2 || original.ne[0] != columns ||
+        first_rows >= original.ne[1] || original.ne[1] - first_rows != second_rows ||
+        file_.tensors.count(prefix + first) || file_.tensors.count(prefix + second))
+        throw std::runtime_error("invalid merged projection: " + prefix + merged);
+    checked(original);
+    auto left = original, right = original;
+    left.ne[1] = first_rows;
+    right.ne[1] = second_rows;
+    left.bytes = gguf_tensor_bytes(left.type, left.ne, prefix + first);
+    right.bytes = gguf_tensor_bytes(right.type, right.ne, prefix + second);
+    if (left.bytes > original.bytes || original.bytes - left.bytes != right.bytes)
+        throw std::runtime_error("invalid merged projection size: " + prefix + merged);
+    right.offset += left.bytes;
+    file_.tensors.emplace(prefix + first, std::move(left));
+    file_.tensors.emplace(prefix + second, std::move(right));
+}
 void MappedGguf::release_tensor(const std::string & name) const {
     if (folder_) return;  // a folder's shards stay mapped; built tensors stay built
     const auto v = tensor(name);

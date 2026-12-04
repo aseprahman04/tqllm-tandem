@@ -83,7 +83,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     require(!f.cold_mmap || !f.cold_store_path.empty(),"cold_mmap requires a persistent cold store");
     require(!f.cold_reclaim_hot || !f.cold_store_path.empty(),"cold_reclaim_hot requires a persistent cold store");
     require(!f.cold_readers || !f.cold_store_path.empty(),"cold_readers requires a persistent cold store");
-    require(!f.ggufs.empty() && !f.mtp.empty(), "manifest needs gguf and mtp lines");
+    require(!f.ggufs.empty(), "manifest needs a gguf line");
     if (!slots_given) { f.slots_auto = true; f.slots = kAutoStartSlots; }  // sized from the device at start-up
     f.chunk = prefill_chunk(options.tune.chunk, f.chunk);  // --prefill-chunk (16384) over the manifest, also when it has none
     if (!f.draft_vocab.empty()) setenv("TQFN_DRAFT_VOCAB", f.draft_vocab.c_str(), 1);
@@ -110,10 +110,12 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     f.arena_decode = std::getenv("TQFN_ARENA_MB") ? f.arena.size : std::min(f.arena.size, size_t(std::max(256,
                      slots_.size() > 1 ? 26 * std::min(64, int(slots_.size()) * (f.drafts + 1)) + 128 : 0)) << 20);
     f.arg_store = {"tqserve", "-"}; for (const auto & g : f.ggufs) f.arg_store.push_back(g);
-    f.arg_store.push_back("--mtp"); f.arg_store.push_back(f.mtp); if (f.gsq_rco) f.arg_store.push_back("--gsq-rco");
+    if (!f.mtp.empty()) { f.arg_store.push_back("--mtp"); f.arg_store.push_back(f.mtp); }
+    if (f.gsq_rco) f.arg_store.push_back("--gsq-rco");
     for (auto & a : f.arg_store) f.argv.push_back(a.data());
     f.fixtures = std::make_unique<Fixtures>();
-    f.cp = std::make_unique<Checkpoint>(int(f.argv.size()), f.argv.data()); f.cp->resident = true; f.cp->reclaim_expert_pages=f.cold_reclaim_hot; f.cp->run = options;
+    f.cp = std::make_unique<Checkpoint>(int(f.argv.size()), f.argv.data()); require(f.cp->has_mtp, "Flash-Next needs embedded MTP or an mtp file");
+    f.cp->resident = true; f.cp->reclaim_expert_pages=f.cold_reclaim_hot; f.cp->run = options;
     { int dev = 0, um = 0; cudaGetDevice(&dev);
       f.cp->run.unified_memory = cudaDeviceGetAttribute(&um, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) == cudaSuccess && um; }
     const auto & c = f.cp->config; auto & checkpoint = *f.cp; FnConfig & run = checkpoint.run; FnRuntime & rt = checkpoint.rt;

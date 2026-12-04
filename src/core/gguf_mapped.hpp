@@ -33,6 +33,9 @@ public:
     GgufBytes expert(const std::string & name, uint64_t index) const;
     // One expert's bytes; for a folder's expert built on read (MLX 4-bit -> Q4_1), also the buffer that owns them.
     std::pair<GgufBytes, std::shared_ptr<const void>> expert_owned(const std::string & name, uint64_t index) const;
+    // Add two row-aligned views of a concatenated GGUF projection. No weight copies.
+    void split_projection(const std::string & prefix, const char * merged, const char * first,
+                          const char * second, uint64_t columns, uint64_t first_rows, uint64_t second_rows);
     bool folder() const { return bool(folder_); }
     // Drop this file's pages from memory; views stay valid and fault back in on access.
     void release_pages() const;

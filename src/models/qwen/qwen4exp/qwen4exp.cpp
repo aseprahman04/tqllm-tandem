@@ -54,15 +54,19 @@ void PleHashConfig::validate() const {
 Qwen4ExpConfig qwen4exp_config(const GgufFile & f) {
     if (f.str("general.architecture") != "qwen4exp") throw std::runtime_error("qwen4exp: wrong architecture");
     Qwen4ExpConfig c;
-    c.layers = scalar(f, "block_count"); c.hidden = scalar(f, "embedding_length");
+    const int blocks = scalar(f, "block_count");
+    const int nextn = scalar(f, "nextn_predict_layers", false, 0.);
+    if (nextn > 1 || nextn >= blocks) throw std::runtime_error("qwen4exp: invalid nextn layer count");
+    c.layers = blocks - nextn; c.hidden = scalar(f, "embedding_length");
     c.experts = scalar(f, "expert_count"); c.topk = scalar(f, "expert_used_count");
     c.expert_ff = scalar(f, "expert_feed_forward_length"); c.shared_ff = scalar(f, "expert_shared_feed_forward_length");
     c.hc = scalar(f, "hyper_connection.count"); c.hc_low_rank = scalar(f, "hyper_connection.low_rank");
     if (c.topk > c.experts || int64_t(c.hc) * c.hidden > std::numeric_limits<int>::max())
         throw std::runtime_error("qwen4exp: invalid expert or hyperconnection dimensions");
     if (f.has("qwen4exp.attention.compress_ratios")) {
-        c.compress_ratios = int_array(array(f, "attention.compress_ratios", c.layers), "compression ratios");
-        if (c.compress_ratios.size() != size_t(c.layers)) throw std::runtime_error("qwen4exp: compression array length mismatch");
+        c.compress_ratios = int_array(array(f, "attention.compress_ratios", blocks), "compression ratios");
+        if (c.compress_ratios.size() != size_t(blocks)) throw std::runtime_error("qwen4exp: compression array length mismatch");
+        c.compress_ratios.resize(c.layers);
     } else c.compress_ratios.assign(c.layers, 0);
     if (std::any_of(c.compress_ratios.begin(), c.compress_ratios.end(), [](int ratio) { return ratio > 64; }))
         throw std::runtime_error("qwen4exp: compression ratio exceeds QSA limit");
@@ -89,8 +93,8 @@ Qwen4ExpConfig qwen4exp_config(const GgufFile & f) {
     c.ple.validate();
     const auto & mask_key = f.kv.find("qwen4exp.attention.recurrent_layers");
     if (mask_key != f.kv.end()) {
-        const auto mask = array(f, "attention.recurrent_layers", c.layers);
-        if (mask.size() != size_t(c.layers) || mask[c.ple_layers[0]] != 1)
+        const auto mask = array(f, "attention.recurrent_layers", blocks);
+        if (mask.size() != size_t(blocks) || mask[c.ple_layers[0]] != 1)
             throw std::runtime_error("qwen4exp: PLE requires a recurrent layer");
     } else {
         const int interval = f.has("qwen4exp.full_attention_interval") ? scalar(f, "full_attention_interval") : 4;

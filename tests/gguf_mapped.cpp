@@ -42,6 +42,10 @@ static void unit_test() {
     { std::ofstream out(path, std::ios::binary); out.write(header.data(), header.size()); out.write(payload.data(), payload.size()); }
     std::filesystem::resize_file(path,16384);
     MappedGguf mapped(path.string());
+    mapped.split_projection("", "embeddings", "first", "second", 32, 3, 2);
+    require(mapped.gather_rows("first", {0, 2}) == mapped.gather_rows("embeddings", {0, 2}) &&
+            mapped.gather_rows("second", {0, 1}) == mapped.gather_rows("embeddings", {3, 4}),
+            "merged Q8 projection changed row order or values");
     const auto before_discard=mapped.tensor("experts");
     const GgufBytes large_view{before_discard.data,8192};
     const std::vector<char> original(large_view.data,large_view.data+large_view.size);
@@ -152,7 +156,7 @@ static void checkpoint_probe(int argc, char ** argv) {
         }
         const std::string name = "blk.0.ffn_gate_exps.weight";
         if (metadata.tensors.count(name)) {
-            for (uint64_t expert : {0u, 511u}) {
+            for (uint64_t expert : {uint64_t(0), uint64_t(config.experts - 1)}) {
                 const auto view = file->expert(name, expert);
                 const auto raw = metadata.read(gguf_expert_slice(metadata.tensors.at(name), expert, name));
                 require(view.size == raw.size() && std::memcmp(view.data, raw.data(), raw.size()) == 0,

@@ -35,6 +35,11 @@ int main() {
                 c.index_heads == 4 && c.index_dim == 128 && c.index_topk == 2048 &&
                 c.ple_layers == std::vector<int>{1},
                 "valid architecture dimensions differ");
+        auto embedded = valid;
+        embedded.kv["qwen4exp.block_count"].num = 5;
+        embedded.kv["qwen4exp.nextn_predict_layers"].num = 1;
+        embedded.kv["qwen4exp.attention.compress_ratios"].arr.push_back(4);
+        require(qwen4exp_config(embedded) == c, "embedded MTP counted as a trunk layer");
         for (const char * key : {"block_count", "expert_count", "hyper_connection.count", "hyper_connection.low_rank",
                                  "ple.conv_kernel", "attention.indexer.head_count", "attention.indexer.key_length",
                                  "attention.indexer.top_k"}) {
