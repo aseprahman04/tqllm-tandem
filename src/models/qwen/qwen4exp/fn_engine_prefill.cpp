@@ -437,10 +437,19 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         tu.workspace_bytes = size_t(1024 + std::max(0L, f_.cp->run.tune.reserve_mb)) << 20;  // --prefill-reserve-mb: headroom for the kernels' own scratch
         // above 128K keep a small margin beyond the plan's own terms (allocator granularity, kernel scratch)
         if (T > 131072) tu.workspace_bytes += size_t(448) << 20;
-        int attn = 0; for (int l = 0; l < c.layers; ++l) if (checkpoint.has_tensor("blk." + std::to_string(l) + ".indexer.k_proj.weight")) ++attn;
+        tqllm::PrefillAttentionLayers attention;
+        for (int l = 0; l < c.layers; ++l) {
+            if (!checkpoint.has_tensor("blk." + std::to_string(l) + ".indexer.k_proj.weight")) continue;
+            const auto & a = S().model_->att[size_t(l)];
+            attention.add(!checkpoint.run.split || checkpoint.run.lr.owns(uint32_t(l)), a.k && a.v && a.qsa);
+        }
+        const auto & mtp = S().model_->mtp_att;
+        const bool missing_mtp = checkpoint.has_mtp && checkpoint.run.head_here() && !(mtp.k && mtp.v && mtp.qsa);
+        const int request_attn = attention.count(P0 > 0 && !kv_host, missing_mtp);
+        int plan_attn = request_attn;
         const int seq_cap = S().model_ && S().model_->kv_capacity ? S().model_->kv_capacity : f_.cp->rt.kv_capacity;
         int plan_cap = seq_cap, plan_T = T;  // the context and prompt the plan sizes for (turn grid: the slot context, below)
-        auto context_term = [&](int block) { return tqllm::prefill_context_bytes(plan_cap, block, attn, checkpoint.attention_kvheads, checkpoint.attention_dim, c.index_dim); };
+        auto context_term = [&](int block) { return tqllm::prefill_context_bytes(plan_cap, block, plan_attn, checkpoint.attention_kvheads, checkpoint.attention_dim, c.index_dim); };
         // the plan counts the QSA selection scratch in context_bytes: release the old one so the free memory it reads is right
         if (f_.cp->rt.qsa_batch) { ck(cudaDeviceSynchronize()); f_.cp->rt.qsa_batch.reset(); cudaMemPool_t pool; ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
         auto free_now = [] { return tqllm::device_free_bytes(); };
@@ -491,9 +500,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             tu.stage = tqllm::flashnext::small_card_stage(f_.cp->run.small_card, f_.cp->run.tune.stage_set, f_.cp->run.tune.stage, whole_T, f_.chunk);
             tu.workspace_bytes = size_t(1024 + std::max(0L, f_.cp->run.tune.reserve_mb)) << 20; if (whole_T > 131072) tu.workspace_bytes += size_t(448) << 20;
             if (mtp_bank) tu.mtp_bank_bytes = mtp_bank;  // the start-up snapshot, not the bank's peak of the moment
-            plan_cap = int(slot_context()); plan_T = whole_T;
+            plan_cap = int(slot_context()); plan_T = whole_T; plan_attn = attention.trunk;
             const auto whole = tqllm::prefill_choice(sh_whole, tune_for, whole_T, fixed_room, mtp_bank, 0, grid0, block0);
-            plan_cap = seq_cap; plan_T = T; tu = tu_now;
+            plan_cap = seq_cap; plan_T = T; plan_attn = request_attn; tu = tu_now;
             grid = whole.chunk; block = whole.block;
             // --split layer, one sequence: the split pipeline's own constant grid (kSplitTurnGrid)
             if (f_.cp->run.split && f_.cp->run.head_only && !f_.cp->run.tune.chunk_set) grid = kSplitTurnGrid;  // the same on every rank

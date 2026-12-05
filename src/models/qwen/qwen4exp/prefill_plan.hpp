@@ -18,6 +18,18 @@
 
 namespace tqllm {
 
+struct PrefillAttentionLayers {
+    int trunk = 0, missing = 0;
+    void add(bool owned, bool allocated) {
+        ++trunk;
+        if (owned && !allocated) ++missing;
+    }
+    // The fixed turn grid uses the cold estimate. A retained device K/V already reduced cudaMemGetInfo's free bytes.
+    int count(bool resume_device_kv, bool missing_mtp) const {
+        return resume_device_kv ? missing + int(missing_mtp) : trunk;
+    }
+};
+
 struct PrefillShape {
     int hidden = 0, hc = 0, expert_ff = 0, topk = 0, experts = 0, layers = 0;
     size_t expert_block_bytes = 0;  // one staged expert (gate + up + down, data + aux) in the bank layout

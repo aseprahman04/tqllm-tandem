@@ -61,6 +61,16 @@ int main() {
     expect(p8.release == p8.need - free0 && p32.release > p8.release, "release covers the shortfall, more for 32K");
     // Flash-Next attention state: 12 attention layers, 2 kv heads x 256, indexer dim 128, sub-chunk 2048
     const size_t ctx32 = prefill_context_bytes(33024, 2048, 12, 2, 256, 128), ctx128 = prefill_context_bytes(126976, 2048, 12, 2, 256, 128);
+    {
+        PrefillAttentionLayers layers;
+        for (int i = 0; i < 10; ++i) layers.add(i >= 5, i != 8);
+        expect(layers.count(false, true) == 10, "the cold grid keeps its original layer count on both ranks");
+        expect(layers.count(true, false) == 1, "a resumed rank reserves only its unallocated local attention layer");
+        expect(layers.count(true, true) == 2, "a missing local MTP state is reserved as well");
+        const auto scratch = prefill_context_bytes(264192, 2048, 0, 2, 256, 128);
+        expect(scratch > 0 && prefill_context_bytes(264192, 2048, layers.count(true, false), 2, 256, 128) > scratch,
+               "the resumed plan retains the shared QSA scratch");
+    }
     expect(ctx32 > 1000 * MB && ctx32 < 2500 * MB, "context state at 32K between 1 and 2.5 GB");
     expect(ctx128 > 3800 * MB && ctx128 < 8000 * MB && ctx128 > 3 * ctx32, "context state at 128K between 3.8 and 8 GB (lean top-k scratch: 4 bytes per query x block), more than 3x the 32K one");
     { auto t = tuning(16384); t.context_bytes = ctx128; expect(prefill_plan(s, t, 122555, free0).need == prefill_plan(s, tuning(16384), 122555, free0).need + ctx128, "the context state adds to the need"); }
