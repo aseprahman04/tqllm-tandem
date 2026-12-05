@@ -5,6 +5,7 @@
 #include "common.cuh"
 #include "qwen2_kernels.cuh"
 #include "qwen35_kernels.cuh"
+#include "attention_gen_kernels.cuh"
 
 #include <math_constants.h>
 #include <cstdlib>
@@ -13,6 +14,7 @@
 namespace {
 
 constexpr int ATT_MAXG = 8;
+using tqllm_attn_gen::attn_gen_merge_k;
 
 template <int DIM> __host__ __device__ constexpr int att_chunk() { return DIM <= 64 ? 128 : 64; }
 
@@ -121,214 +123,6 @@ void launch(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat
     attn_merge_k<DIM><<<dim3(h, nq), DIM, 0, s>>>(part, y, nsplit, seq0, h);
 }
 
-// ---- general multi-query attention (drafter): per-query key range [lo, hi) with an optional sliding window ----
-// Query z sits at position p = *dpos + z. Causal: hi = p + 1; non-causal (DFlash block): hi = *dpos + nq for every
-// query. Window w > 0: lo = max(0, p - w + 1). Splits are fixed-size chunks of the whole context; chunks outside
-// [lo, hi) write an empty partial (max -inf, sum 0).
-template <int DIM>
-__global__ void attn_gen_split_k(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
-                                 float * part, const int * dpos, int nq, int heads, int kvheads, float scale,
-                                 int nsplit, int causal, int window, int ring) {
-    constexpr int CHUNK = att_chunk<DIM>();
-    __shared__ float qs[ATT_MAXG][DIM];
-    __shared__ float sc[ATT_MAXG][CHUNK];
-    __shared__ __align__(16) __nv_bfloat16 vs[CHUNK][DIM];
-    __shared__ float mx[ATT_MAXG], sm[ATT_MAXG];
-    const int kh = blockIdx.x, split = blockIdx.y, z = blockIdx.z, t = threadIdx.x;
-    const int g = heads / kvheads;
-    const int p = *dpos + z, hi = causal ? p + 1 : *dpos + nq, lo = window > 0 ? max(0, p - window + 1) : 0;
-    const int base = ring ? max(0, *dpos - window + 1) / CHUNK * CHUNK : 0;  // ring: scan the window only
-    const int start = base + split * CHUNK, a = max(start, lo), bnd = min(start + CHUNK, hi);
-    const int slot0 = ring ? start % ring : start;  // chunk-aligned, ring % CHUNK == 0 -> no wrap inside a chunk
-    float * out0 = part + (int64_t(z) * heads + kh * g) * nsplit * (DIM + 2);
-    if (a >= bnd) {  // empty chunk for this query
-        if (t < g) {
-            float * o = out0 + (int64_t(t) * nsplit + split) * (DIM + 2);
-            o[DIM] = -CUDART_INF_F;
-            o[DIM + 1] = 0.f;
-        }
-        return;
-    }
-    const int n = bnd - start;  // positions start .. bnd-1 loaded; those below `a` are masked
-    for (int i = t; i < g * DIM; i += blockDim.x)
-        qs[i / DIM][i % DIM] = __bfloat162float(q[(int64_t(z) * heads + kh * g + i / DIM) * DIM + i % DIM]);
-    for (int i = t; i < n * (DIM / 8); i += blockDim.x) {
-        const int pp = i / (DIM / 8), c = i % (DIM / 8);
-        reinterpret_cast<uint4 *>(&vs[pp][0])[c] =
-            reinterpret_cast<const uint4 *>(vc + (int64_t(slot0 + pp) * kvheads + kh) * DIM)[c];
-    }
-    __syncthreads();
-    if (t < CHUNK) {
-        float sacc[ATT_MAXG];
-        for (int h = 0; h < ATT_MAXG; ++h) sacc[h] = 0.f;
-        const bool live = t < n && start + t >= a;
-        if (live) {
-            const uint4 * kr = reinterpret_cast<const uint4 *>(kc + (int64_t(slot0 + t) * kvheads + kh) * DIM);
-            for (int c = 0; c < DIM / 8; ++c) {
-                const uint4 raw = kr[c];
-                const __nv_bfloat16 * kv = reinterpret_cast<const __nv_bfloat16 *>(&raw);
-#pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const float kf = __bfloat162float(kv[e]);
-                    for (int h = 0; h < g; ++h) sacc[h] += qs[h][c * 8 + e] * kf;
-                }
-            }
-        }
-        for (int h = 0; h < g; ++h) sc[h][t] = live ? sacc[h] * scale : -CUDART_INF_F;
-    }
-    __syncthreads();
-    const int warp = t / 32, lane = t % 32, nwarps = blockDim.x / 32;
-    for (int h = warp; h < g; h += nwarps) {
-        float m = -CUDART_INF_F;
-        for (int pp = lane; pp < CHUNK; pp += 32) m = fmaxf(m, sc[h][pp]);
-        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-        float zz = 0.f;
-        for (int pp = lane; pp < CHUNK; pp += 32) {
-            const float e = sc[h][pp] > -CUDART_INF_F ? expf(sc[h][pp] - m) : 0.f;
-            sc[h][pp] = e;
-            zz += e;
-        }
-        for (int o = 16; o; o >>= 1) zz += __shfl_xor_sync(0xffffffffu, zz, o);
-        if (lane == 0) {
-            mx[h] = m;
-            sm[h] = zz;
-        }
-    }
-    __syncthreads();
-    for (int i = t; i < g * DIM; i += blockDim.x) {
-        const int h = i / DIM, d = i % DIM;
-        float acc = 0.f;
-        for (int pp = 0; pp < n; ++pp) acc += sc[h][pp] * __bfloat162float(vs[pp][d]);
-        float * o = out0 + (int64_t(h) * nsplit + split) * (DIM + 2);
-        o[d] = acc;
-        if (d == 0) {
-            o[DIM] = mx[h];
-            o[DIM + 1] = sm[h];
-        }
-    }
-}
-
-// Same partials as attn_gen_split_k, but one block per (kv head, chunk) serves all nq * g query rows (<= 32), so each
-// K/V chunk is read once instead of once per query. QK: two threads per key (64 dims each, K row in registers).
-template <int DIM>
-__global__ void __launch_bounds__(128) attn_gen_mq_k(const __nv_bfloat16 * q, const __nv_bfloat16 * kc,
-                                                     const __nv_bfloat16 * vc, float * part, const int * dpos, int nq,
-                                                     int heads, int kvheads, float scale, int nsplit, int causal,
-                                                     int window, int ring) {
-    constexpr int CHUNK = 64, MAXR = 32, HD = DIM / 2, SCS = CHUNK + 4;
-    static_assert(DIM == 128, "attn_gen_mq_k: head_dim 128");
-    __shared__ __align__(16) float qs[MAXR][DIM];
-    __shared__ __align__(16) float sc[MAXR][SCS];
-    __shared__ __align__(16) __nv_bfloat16 vs[CHUNK][DIM];
-    const int kh = blockIdx.x, split = blockIdx.y, t = threadIdx.x;
-    const int g = heads / kvheads, rows = nq * g, p0 = *dpos;
-    const int lo_min = window > 0 ? max(0, p0 - window + 1) : 0, hi_max = p0 + nq;
-    const int base = ring ? lo_min / CHUNK * CHUNK : 0;
-    const int start = base + split * CHUNK, a = max(start, lo_min), bnd = min(start + CHUNK, hi_max);
-    const int slot0 = ring ? start % ring : start;
-    auto out = [&](int r) { return part + ((int64_t(r / g) * heads + kh * g + r % g) * nsplit + split) * (DIM + 2); };
-    if (a >= bnd) {
-        for (int r = t; r < rows; r += blockDim.x) out(r)[DIM] = -CUDART_INF_F, out(r)[DIM + 1] = 0.f;
-        return;
-    }
-    const int n = bnd - start;
-    for (int i = t; i < rows * DIM; i += blockDim.x) {
-        const int r = i / DIM;
-        qs[r][i % DIM] = __bfloat162float(q[(int64_t(r / g) * heads + kh * g + r % g) * DIM + i % DIM]);
-    }
-    for (int i = t; i < n * (DIM / 8); i += blockDim.x) {
-        const int pp = i / (DIM / 8), c = i % (DIM / 8);
-        reinterpret_cast<uint4 *>(&vs[pp][0])[c] =
-            reinterpret_cast<const uint4 *>(vc + (int64_t(slot0 + pp) * kvheads + kh) * DIM)[c];
-    }
-    for (int i = n * (DIM / 8) + t; i < CHUNK * (DIM / 8); i += blockDim.x)  // P is 0 there; 0 * stale smem may be NaN
-        reinterpret_cast<uint4 *>(&vs[i / (DIM / 8)][0])[i % (DIM / 8)] = make_uint4(0u, 0u, 0u, 0u);
-    const int key = t / 2, half = t % 2;
-    float kf[HD];
-    if (key < n) {
-        const uint4 * kr = reinterpret_cast<const uint4 *>(kc + (int64_t(slot0 + key) * kvheads + kh) * DIM + half * HD);
-#pragma unroll
-        for (int c = 0; c < HD / 8; ++c) {
-            const uint4 raw = kr[c];
-            const __nv_bfloat16 * kv = reinterpret_cast<const __nv_bfloat16 *>(&raw);
-#pragma unroll
-            for (int e = 0; e < 8; ++e) kf[c * 8 + e] = __bfloat162float(kv[e]);
-        }
-    } else {
-#pragma unroll
-        for (int i = 0; i < HD; ++i) kf[i] = 0.f;
-    }
-    __syncthreads();
-    for (int r = 0; r < rows; ++r) {
-        const float4 * qr = reinterpret_cast<const float4 *>(&qs[r][half * HD]);
-        float s = 0.f;
-#pragma unroll
-        for (int c = 0; c < HD / 4; ++c) {
-            const float4 qv = qr[c];
-            s += qv.x * kf[4 * c] + qv.y * kf[4 * c + 1] + qv.z * kf[4 * c + 2] + qv.w * kf[4 * c + 3];
-        }
-        s += __shfl_xor_sync(0xffffffffu, s, 1);
-        if (half == 0) {
-            const int p = p0 + r / g, kpos = start + key;
-            const int lo = window > 0 ? max(0, p - window + 1) : 0, hi = causal ? p + 1 : hi_max;
-            sc[r][key] = key < n && kpos >= lo && kpos < hi ? s * scale : -CUDART_INF_F;
-        }
-    }
-    __syncthreads();
-    __shared__ float mx[MAXR], sm[MAXR];
-    const int warp = t / 32, lane = t % 32;
-    for (int r = warp; r < rows; r += blockDim.x / 32) {
-        const float v0 = sc[r][lane], v1 = sc[r][lane + 32];
-        float m = fmaxf(v0, v1);
-        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-        const float e0 = v0 > -CUDART_INF_F ? expf(v0 - m) : 0.f, e1 = v1 > -CUDART_INF_F ? expf(v1 - m) : 0.f;
-        sc[r][lane] = e0, sc[r][lane + 32] = e1;
-        float zz = e0 + e1;
-        for (int o = 16; o; o >>= 1) zz += __shfl_xor_sync(0xffffffffu, zz, o);
-        if (lane == 0) mx[r] = m, sm[r] = zz;
-    }
-    __syncthreads();
-    // PV: thread owns dim d for every row; P read 4 keys at a time
-    const int d = t;
-    float acc[MAXR];
-#pragma unroll
-    for (int r = 0; r < MAXR; ++r) acc[r] = 0.f;
-    for (int pp = 0; pp < CHUNK; pp += 4) {
-        const float v0 = __bfloat162float(vs[pp][d]), v1 = __bfloat162float(vs[pp + 1][d]);
-        const float v2 = __bfloat162float(vs[pp + 2][d]), v3 = __bfloat162float(vs[pp + 3][d]);
-#pragma unroll
-        for (int r = 0; r < MAXR; ++r) {
-            if (r >= rows) break;
-            const float4 p = *reinterpret_cast<const float4 *>(&sc[r][pp]);
-            acc[r] += p.x * v0 + p.y * v1 + p.z * v2 + p.w * v3;
-        }
-    }
-#pragma unroll
-    for (int r = 0; r < MAXR; ++r) {
-        if (r >= rows) break;
-        float * o = out(r);
-        o[d] = acc[r];
-        if (d == 0) o[DIM] = mx[r], o[DIM + 1] = sm[r];
-    }
-}
-
-template <int DIM> __global__ void attn_gen_merge_k(const float * part, __nv_bfloat16 * y, int nsplit, int heads) {
-    const int h = blockIdx.x, d = threadIdx.x, qz = blockIdx.y;
-    const float * base = part + (int64_t(qz) * heads + h) * nsplit * (DIM + 2);
-    y += int64_t(qz) * heads * DIM;
-    float m = -CUDART_INF_F;
-    for (int s = 0; s < nsplit; ++s) m = fmaxf(m, base[s * (DIM + 2) + DIM]);
-    float zz = 0.f, acc = 0.f;
-    for (int s = 0; s < nsplit; ++s) {
-        const float * pp = base + s * (DIM + 2);
-        if (!(pp[DIM + 1] > 0.f)) continue;
-        const float w = expf(pp[DIM] - m);
-        zz += pp[DIM + 1] * w;
-        acc += pp[d] * w;
-    }
-    y[h * DIM + d] = __float2bfloat16_rn(acc / zz);
-}
-
 // ---- multi-query verify attention (head_dim 256): one block per (kv head, split) serves every query position ----
 // nq query positions at seq0 - 1 .. seq0 + nq - 2 (query z sees keys [0, seq0 + z)). Fixed split count: block s walks
 // its key range in tiles of MQ_TILE, staging K and V once in shared memory for all nq * g query rows, with an online
@@ -352,9 +146,11 @@ static __device__ __constant__ float turbo3_attn_centroids[8] = {
     -0.190207f, -0.118786f, -0.066822f, -0.021663f, 0.021663f, 0.066822f, 0.118786f, 0.190207f
 };
 
-__global__ void turbo3_inverse_multi_k(__nv_bfloat16 * data, int heads, int dim) {
+// qsa_seq0 (QSA rows of a chain block): only the rows whose split point is >= qsa_from
+__global__ void turbo3_inverse_multi_k(__nv_bfloat16 * data, int heads, int dim, const int * qsa_seq0 = nullptr, int qsa_from = 0) {
     const int d = threadIdx.x, sub = blockIdx.x % (dim / 128), h = (blockIdx.x / (dim / 128)) % heads;
     const int q = blockIdx.x / (heads * (dim / 128));
+    if (qsa_seq0 && tqllm_dev::tq_split_point(*qsa_seq0 - 1 + q) < qsa_from) return;
     const int64_t base = (int64_t(q) * heads + h) * dim + sub * 128;
     __shared__ float x[128];
     x[d] = __bfloat162float(data[base + d]) * turbo3_attn_s2[d];
@@ -383,11 +179,6 @@ __device__ __forceinline__ uint32_t pack_bf16(float x, float y) {
     return *reinterpret_cast<const uint32_t *>(&h);
 }
 
-__device__ __forceinline__ uint32_t pack_bf16(__nv_bfloat16 x, __nv_bfloat16 y) {
-    const __nv_bfloat162 h(x, y);
-    return *reinterpret_cast<const uint32_t *>(&h);
-}
-
 __device__ __forceinline__ void cp_async16(void * dst, const void * src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src));
 }
@@ -399,12 +190,22 @@ __device__ __forceinline__ void cp_async16(void * dst, const void * src) {
 // K/V tiles of 32 keys are double-buffered with cp.async.
 // Q8: the cache is int8 with one FP16 scale per 32 values ([pos][kv head][DIM / 32]); int8 tiles are double-buffered
 // with cp.async and converted to BF16 in shared memory before the (unchanged) tensor-core phases.
-template <int DIM, bool Q8, bool TURBO3V>
+// SEL (QSA, qwen35_qsa.cuh): grid z = one row of the verify block; its keys are the 4 positions of each of its selected
+// blocks sel[z][512], in that order, in place of the cache positions below its split point. A row whose split point is
+// below `from` is left alone (a dense row). The row's partials depend on its own query and selection only.
+template <int DIM, bool Q8, bool TURBO3V, bool SEL = false>
 __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const void * kc_, const void * vc_,
                                                  const __half * ksc, const __half * vsc, float * part,
                                                  const int * dseq0, int nq, int heads, int kvheads, float scale,
                                                  int nsplit, int query_offset, int pstride, int blk,
-                                                 const int * dep = nullptr) {
+                                                 const int * dep = nullptr, const int32_t * sel = nullptr, int from = 0) {
+    constexpr int SEL_KEYS = 2048;  // 512 blocks of 4
+    if constexpr (SEL) {
+        const int z = blockIdx.z;
+        if (tq_split_point(*dseq0 - 1 + (dep ? dep[z] : z)) < from) return;
+        q += int64_t(z) * heads * DIM, part += int64_t(z) * heads * pstride * (DIM + 2), sel += int64_t(z) * (SEL_KEYS / 4);
+        nq = 1, dep = nullptr;
+    }
     static_assert(DIM == 256 && MQ_TILE == 32 && MQ_MAXROWS == 48, "warp layout assumes 8 warps, 3 m-tiles, 4 n-tiles");
     constexpr int MT = MQ_MAXROWS / 16;
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -426,7 +227,6 @@ __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const 
     float * sc = lut + (TURBO3V ? 8 : 0);                                        // [MAXROWS][SCS]
     const auto * kc = static_cast<const __nv_bfloat16 *>(kc_), * vc = static_cast<const __nv_bfloat16 *>(vc_);
     const auto * kq = static_cast<const int8_t *>(kc_), * vq = static_cast<const int8_t *>(vc_);
-    const auto * v3 = static_cast<const uint8_t *>(vc_);
     // per-row running max / sum / rescale live in the 4 padding columns of each score row
     auto mrow_ = [&](int r) -> float & { return sc[r * SCS + MQ_TILE]; };
     auto lrow_ = [&](int r) -> float & { return sc[r * SCS + MQ_TILE + 1]; };
@@ -438,13 +238,13 @@ __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const 
     // tiles interleaved over the splits (tile i -> split i % nsplit): a key's split and summation order depend only on
     // its position, not on nq, so a query's result is the same for any verify width
     // blk: keys of the current block (slots seq0 - 1 ..) are left to attn_blk_k, so this pass covers [0, seq0 - 1)
-    const int stride = nsplit * MQ_TILE, beg = split * MQ_TILE, end = blk ? seq0 - 1 : seq_last;
+    const int stride = nsplit * MQ_TILE, beg = split * MQ_TILE, end = SEL ? SEL_KEYS : blk ? seq0 - 1 : seq_last;
     // blk (two-part verify attention): row r (query z = r / g at position qpos = seq0 - 1 + depth) takes keys below
     // tq_split_point(qpos) here; attn_blk_k does the rest. The split depends on qpos alone, never on where the block starts.
     __shared__ int lim[MQ_MAXROWS];
     if (t < MQ_MAXROWS) {
         const int z = t / g;
-        lim[t] = blk ? tq_split_point(seq0 - 1 + (dep ? dep[min(z, nq - 1)] : z)) : seq0 + z;
+        lim[t] = SEL ? SEL_KEYS : blk ? tq_split_point(seq0 - 1 + (dep ? dep[min(z, nq - 1)] : z)) : seq0 + z;
     }
     auto sh = [](const void * p) { return uint32_t(__cvta_generic_to_shared(p)); };
 
@@ -465,21 +265,23 @@ __global__ void __launch_bounds__(DIM) attn_mq_k(const __nv_bfloat16 * q, const 
                 if constexpr (Q8V) cp_async16(vss + (buf * MQ_TILE + t) * (DIM / 32), vsc + si);
             }
             asm volatile("cp.async.commit_group;\n" ::);
-            return;
-        }
-        for (int i = t; i < MQ_TILE * (DIM / 8); i += blockDim.x) {
-            const int p = i / (DIM / 8), c = i % (DIM / 8);
-            __nv_bfloat16 * dk = kbuf + (buf * MQ_TILE + p) * KS + c * 8, * dv = vbuf + (buf * MQ_TILE + p) * KS + c * 8;
-            if (p < n) {
-                const int64_t src = (int64_t(t0 + p) * kvheads + kh) * DIM + c * 8;
-                cp_async16(dk, kc + src);
-                cp_async16(dv, vc + src);
-            } else {  // zero tail: 0 * stale NaN in the MMA
-                *reinterpret_cast<uint4 *>(dk) = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4 *>(dv) = make_uint4(0, 0, 0, 0);
+        } else {
+            for (int i = t; i < MQ_TILE * (DIM / 8); i += blockDim.x) {
+                const int p = i / (DIM / 8), c = i % (DIM / 8);
+                __nv_bfloat16 * dk = kbuf + (buf * MQ_TILE + p) * KS + c * 8, * dv = vbuf + (buf * MQ_TILE + p) * KS + c * 8;
+                if (p < n) {
+                    int key = t0 + p;
+                    if constexpr (SEL) key = sel[key / 4] * 4 + key % 4;
+                    const int64_t src = (int64_t(key) * kvheads + kh) * DIM + c * 8;
+                    cp_async16(dk, kc + src);
+                    cp_async16(dv, vc + src);
+                } else {  // zero tail: 0 * stale NaN in the MMA
+                    *reinterpret_cast<uint4 *>(dk) = make_uint4(0, 0, 0, 0);
+                    *reinterpret_cast<uint4 *>(dv) = make_uint4(0, 0, 0, 0);
+                }
             }
+            asm volatile("cp.async.commit_group;\n" ::);
         }
-        asm volatile("cp.async.commit_group;\n" ::);
     };
     if (beg < end) stage(0, beg);
 
@@ -684,46 +486,6 @@ void attention_decode_multi(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, c
     else throw std::invalid_argument("attention_decode: head_dim must be 64 or 256");
 }
 
-int attention_gen_partial_floats(int heads, int context, int nq) {
-    return nq * heads * ((context + att_chunk<128>() - 1) / att_chunk<128>()) * (128 + 2);
-}
-
-void attention_gen128(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y,
-                      float * part, const int * dpos, int nq, int max_seq, int h, int kh, float scale, bool causal,
-                      int window, cudaStream_t s, int ring) {
-    if (h % kh || h / kh > ATT_MAXG) throw std::invalid_argument("attention_gen128: <= 8 query heads per KV head");
-    constexpr int CH = att_chunk<128>();
-    if (ring && (window <= 0 || ring % CH || ring < window + nq + CH))
-        throw std::invalid_argument("attention_gen128: ring needs a window, ring % 64 == 0, ring >= window + nq + 64");
-    const int nsplit = ring ? (window + nq + CH - 1) / CH + 1 : (max_seq + CH - 1) / CH;
-    // Causal target decoding and verification must use the same reduction at every batch width.
-    if (!causal && (h / kh) * nq <= 32)
-        attn_gen_mq_k<128><<<dim3(kh, nsplit), 128, 0, s>>>(q, kc, vc, part, dpos, nq, h, kh, scale, nsplit,
-                                                            causal ? 1 : 0, window, ring);
-    else
-        attn_gen_split_k<128><<<dim3(kh, nsplit, nq), 128, 0, s>>>(q, kc, vc, part, dpos, nq, h, kh, scale, nsplit,
-                                                                   causal ? 1 : 0, window, ring);
-    attn_gen_merge_k<128><<<dim3(h, nq), 128, 0, s>>>(part, y, nsplit, h);
-}
-
-void attention_gen256(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y,
-                      float * part, const int * dpos, int nq, int max_seq, int h, int kh, float scale, bool causal,
-                      cudaStream_t s) {
-    if (h % kh || h / kh > ATT_MAXG) throw std::invalid_argument("attention_gen256: <= 8 query heads per KV head");
-    const int nsplit = (max_seq + att_chunk<256>() - 1) / att_chunk<256>();
-    attn_gen_split_k<256><<<dim3(kh, nsplit, nq), 128, 0, s>>>(q, kc, vc, part, dpos, nq, h, kh, scale, nsplit,
-                                                               causal ? 1 : 0, 0, 0);
-    attn_gen_merge_k<256><<<dim3(h, nq), 256, 0, s>>>(part, y, nsplit, h);
-}
-
-int attention_gen256_partial_floats(int heads, int context, int nq) {
-    return nq * heads * ((context + att_chunk<256>() - 1) / att_chunk<256>()) * (256 + 2);
-}
-
-void attention_merge256(const float * part, __nv_bfloat16 * y, int nsplit, int heads, int nq, cudaStream_t s) {
-    attn_gen_merge_k<256><<<dim3(heads, nq), 256, 0, s>>>(part, y, nsplit, heads);
-}
-
 int attention_mq_partial_floats(int heads, int nq, int nsplit) { return nq * heads * nsplit * (256 + 2); }
 
 #include "attention_ctv.inc"
@@ -731,6 +493,8 @@ int attention_mq_partial_floats(int heads, int nq, int nsplit) { return nq * hea
 #include "attention_fap.inc"
 
 #include "attention_fab.inc"
+
+#include "attention_qsa.inc"
 
 
 } // namespace tqllm_cuda

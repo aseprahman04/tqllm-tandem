@@ -1,18 +1,47 @@
+#include <set>
+#include <tuple>
 #include <chrono>
 // Flash-Next layer forward (decode, verify and short prefill chunks) and the router.
 #include "debug.hpp"
 #include "fn_model.hpp"
 #include "decode_rules.hpp"
+#include <atomic>
+#include "fn_graphs.hpp"
+#include "fn_moe_dump.hpp"
+#include "fn_ablate.hpp"
+#include "gguf.hpp"
 #include <map>
+#include <mutex>
+#include <thread>
 #include <tuple>
 #include "hot_cold_policy.hpp"
+#include "host_expert_tier.hpp"
+#include "core/tp_comm.hpp"
+#include "expert_parallel.hpp"
+#include "experts/moe_kernels.cuh"
+
+namespace { tqllm::flashnext::DecodeGraphs g_decode_graphs; }  // fn_graphs.hpp
+void release_decode_graphs(uint64_t owner) { g_decode_graphs.release(owner); }
+size_t decode_graph_instantiations() { return g_decode_graphs.instantiated(); }
 
 // A step whose captured part fails (an operation not allowed in a capture: a weight uploaded on its first use, a handle
-// created) runs again without a graph; nothing in an open capture has executed, so the plain run starts from the same
-// state. Its layer key then takes two plain calls again before the next capture.
+// created) runs again without a graph; nothing in an open capture has executed, so the host state the step changed
+// (StepUndo: buffer swaps, lengths, first-use buffers) is restored and the plain run starts from the same state. Its layer
+// key then takes two plain calls again before the next capture.
 void DecodeModel::layer_forward(int layer, std::unique_ptr<Device<float>> & residual, int n, const float * ple_rows,
                    AttentionState * attn, MixedExpertCache & cache, const std::vector<Seg> * segs,
                    const PrefillSink * sink) {
+    tqllm::flashnext::StepUndo<std::unique_ptr<Device<float>>> undo;
+    auto save = [&](DecodeModel & m) {
+        if (layer < int(m.rec.size())) {
+            RecurrentState & r = m.rec[size_t(layer)];
+            undo.swapped(r.history, r.history2); undo.swapped(r.state, r.state2); undo.value(r.last_n); undo.value(r.channels);
+        }
+        if (layer < int(m.att.size())) undo.value(m.att[size_t(layer)].len); else undo.value(m.mtp_att.len);
+        if (layer < int(m.ple_past.size())) { undo.first_use(m.ple_past[size_t(layer)]); undo.first_use(m.ple_old[size_t(layer)]); undo.first_use(m.ple_saved[size_t(layer)]); }
+    };
+    if (segs) for (const auto & sg : *segs) save(*sg.m); else save(*this);
+    if (attn) undo.value(attn->len);
     try { layer_forward_step(layer, residual, n, ple_rows, attn, cache, segs, sink, false); }
     catch (const std::exception & e) {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
@@ -22,6 +51,7 @@ void DecodeModel::layer_forward(int layer, std::unique_ptr<Device<float>> & resi
         (void) cudaGetLastError();
         static int logged = 0;
         if (logged++ < 4) std::fprintf(stderr, "tqllm: layer %d graph capture failed (%s); the step runs without a graph\n", layer, e.what());
+        undo.restore();
         layer_forward_step(layer, residual, n, ple_rows, attn, cache, segs, sink, true);
     }
 }
@@ -57,16 +87,11 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // Every step updates all kernel parameters (weights included), so layers of one kind share an exec, keyed by its
     // topology: the node count changes with the position in attention layers and with the draft in the MTP layer.
     // One exec per layer and variant (~11 x 49) held ~1.3 GB the expert banks had taken (out of memory on a 3090).
-    struct GraphKey { const void * model; int kind, n; size_t nodes; bool operator<(const GraphKey & o) const { return std::tie(model, kind, n, nodes) < std::tie(o.model, o.kind, o.n, o.nodes); } };
-    static std::map<GraphKey, int> calls;  // kind = layer here: calls 1-2 of each layer run plain
-    struct GraphSlot { cudaGraphExec_t exec = nullptr; cudaEvent_t done = nullptr; };
-    static std::map<GraphKey, std::vector<GraphSlot>> graphs;
-    const GraphKey gkey{this, layer, n, 0};
     // A decode call into a bank that holds every expert (GB10: all resident) builds its slot and dedup maps on the device
     // from the routed ids: no readback, no host map build, and the layer's graph runs to the end of the layer (same
     // kernels and maps as the split path with every assignment a hit: test-dedup-maps).
     const int * full_slots = nullptr;
-    if (!sink && !cp.rt.hot_map && !cp.run.small_card && (spec || n == 1) && n * c.topk <= std::min(1024, cache.slots(layer))) {
+    if (!sink && !cp.rt.hot_map && !cp.run.small_card && tqllm::flashnext::device_maps(n, c.topk, cache.slots(layer), c.experts, spec)) {
         struct Table { std::vector<int> host; std::unique_ptr<Device<int>> dev; };
         static std::map<std::pair<const MixedExpertCache *, int>, Table> tables;
         static std::vector<int> slot_of;
@@ -81,13 +106,29 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             }
         }
     }
+    // --split experts, rank 0: each forward is offered to rank 1 at layer 0 (a busy rank 1 declines); a rank 1 that went
+    // away (or a forward left open) turns expert parallelism off. The local branch below computes every expert (all
+    // resident), so the output stays the same either way.
+    tqllm::ExpertParallel * const ep = cp.run.experts && cp.run.experts->rank() == 0 && layer < c.layers ? cp.run.experts.get() : nullptr;
+    const bool ep_on = ep && ep->before_layer(layer, n, full_slots != nullptr) == tqllm::EpCall::Exchange;
+    // Reference projections use the main stream for activation rounding.
+    const bool side = !cp.cpu_q8_projection && tqllm::flashnext::side_branches(full_slots != nullptr, segs != nullptr, sink != nullptr, ep_on);
+    SideBranch * const branch = side ? &SideBranch::get() : nullptr;  // made before a capture starts
     bool capturing = false;
     // several sequences (segs) only when the maps are built on the device: their split path waits on the routed ids per layer
-    // up to 8 rows; with the maps on the device (no host wait in the layer) up to 32 (np 8 x 4-row blocks)
-    if (graph_on && spec && (!segs || full_slots) && !sink && n <= (full_slots ? 32 : 8) && g_arena && !g_persistent) {
-        static int epoch = -1; if (epoch != cp.rt.prefill_epoch) { epoch = cp.rt.prefill_epoch; calls.clear(); }  // lazy scratch is rebuilt by plain calls
-        if (plain) calls[gkey] = 0;
-        if (++calls[gkey] > 2) { ck(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal)); capturing = true; }  // calls 1-2 run plain: lazy allocations happen outside capture
+    // up to 8 rows; with the maps on the device (no host wait in the layer) every verify batch the device maps take
+    // (graph_rows_max); each row count keeps its own graphs
+    const bool graph_path = graph_on && spec && (!segs || full_slots) && !sink && n <= tqllm::flashnext::layer_graph_rows(full_slots, c.topk) && g_arena && !g_persistent;
+    static const bool dbg_paths = tqllm::debug_on("graphs");
+    if (dbg_paths && layer == 0 && !sink) {  // TQLLM_DEBUG=graphs: the path of each decode / verify row count, once
+        static std::set<std::tuple<int, bool, bool>> seen;
+        if (seen.insert({n, full_slots != nullptr, graph_path}).second)
+            std::fprintf(stderr, "tqllm: decode rows %d: %s maps, %s\n", n, full_slots ? "device" : "host", graph_path ? "layer graphs" : "eager");
+    }
+    if (graph_path) {
+        static int epoch = -1; if (epoch != cp.rt.prefill_epoch) { epoch = cp.rt.prefill_epoch; g_decode_graphs.reset_warmup(); }  // lazy scratch is rebuilt by plain calls
+        if (g_decode_graphs.capture(graph_owner, layer, n, plain)) { ck(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal)); capturing = true; }  // calls 1-2 run plain: lazy allocations happen outside capture
+        else ++cp.rt.trace_plain;
     }
     const bool trunk = layer < c.layers, attention = !trunk || c.compress_ratios[layer];
     Device<float> norm(size_t(width) * n), mixed(size_t(h) * n), inject(size_t(c.hc) * n), block(size_t(h) * n), combined(size_t(width) * n);
@@ -148,10 +189,17 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // (and its BF16 image for the BF16 GDN alpha / beta and indexer k / q projections)
     std::unique_ptr<Device<__half>> mixh; std::unique_ptr<Device<__nv_bfloat16>> mixb;
     if (hc_rsh && !segs && n > 64) { mixh = std::make_unique<Device<__half>>(size_t(n) * h); mixb = std::make_unique<Device<__nv_bfloat16>>(size_t(n) * h); }
+    // decode blocks on the plain path: the fused up + mix launch writes the FP16 image of the mixed rows, which the attention /
+    // GDN projections (attn_h) and the experts and the shared expert (ffn_h_img) read instead of converting them
+    std::unique_ptr<Device<__half>> mix_img[2];
+    if (!hc_rs && !hc_rsh && n <= 8) for (auto & m : mix_img) m = std::make_unique<Device<__half>>(size_t(n) * h);
+    const __half * attn_h = nullptr;
     if (hc_rsh) mix_device_h(cp, prefix + "hc_attn_", normh->p, inj_img, n, mixed.p, inject.p, res_b ? nullptr : residual->p, rs->p, attn_gamma,
                              mixh ? mixh->p : nullptr, mixb ? mixb->p : nullptr, res_b);
-    else mix_device(cp, prefix + "hc_attn_", norm.p, n, mixed.p, inject.p, normb->p,
-                    hc_rs ? residual->p : nullptr, hc_rs ? rs->p : nullptr, hc_rs ? attn_gamma : nullptr);
+    else if (mix_device(cp, prefix + "hc_attn_", norm.p, n, mixed.p, inject.p, normb->p,
+                        hc_rs ? residual->p : nullptr, hc_rs ? rs->p : nullptr, hc_rs ? attn_gamma : nullptr, branch,
+                        mix_img[0] ? mix_img[0]->p : nullptr)) attn_h = mix_img[0]->p;
+    if (mixh) attn_h = mixh->p;
     if (segs) {  // row-wise projections once for every sequence of the batch
         // row-wise projections once for all sequences; only the stateful middle (conv + recurrence, KV + attention) per sequence
         const std::string pf = "blk." + std::to_string(layer) + ".";
@@ -159,34 +207,51 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             const int heads = cp.attention_heads, kvh = cp.attention_kvheads, ad = cp.attention_dim;
             Device<float> qgB(size_t(n) * heads * ad * 2), kB(size_t(n) * kvh * ad), vB(kB.count), aoB(size_t(n) * heads * ad);
             {
-                const Checkpoint::SharedInput shared_in(cp, mixed.p, size_t(n) * h);
+                const Checkpoint::SharedInput shared_in(cp, mixed.p, size_t(n) * h, const_cast<__half *>(attn_h));
                 cp.project(pf + "attn_q.weight", mixed.p, qgB.p, h, heads * ad * 2, n);
                 cp.project(pf + "attn_k.weight", mixed.p, kB.p, h, kvh * ad, n);
                 cp.project(pf + "attn_v.weight", mixed.p, vB.p, h, kvh * ad, n);
             }
-            for (const auto & sg : *segs) {
-                const AttnPre pre{qgB.p + size_t(sg.off) * heads * ad * 2, kB.p + size_t(sg.off) * kvh * ad, vB.p + size_t(sg.off) * kvh * ad};
-                attention_core(cp, mixed.p + size_t(sg.off) * h, nullptr, sg.n, layer, nullptr, trunk ? &sg.m->att[layer] : &sg.m->mtp_att,
-                               &pre, aoB.p + size_t(sg.off) * heads * ad);
-            }
-            tqllm_cuda::fn_attention_gate(aoB.p, qgB.p, heads, ad, n, nullptr);
-            cp.project(pf + "attn_output.weight", aoB.p, block.p, heads * ad, h, n);
+            std::vector<AttnSeg> as;
+            for (const auto & sg : *segs) as.push_back({trunk ? &sg.m->att[layer] : &sg.m->mtp_att, sg.off, sg.n});
+            if (!attention_multi(cp, mixed.p, as, n, layer, AttnPre{qgB.p, kB.p, vB.p}, aoB.p))
+                for (const auto & sg : *segs) {
+                    const AttnPre pre{qgB.p + size_t(sg.off) * heads * ad * 2, kB.p + size_t(sg.off) * kvh * ad, vB.p + size_t(sg.off) * kvh * ad};
+                    attention_core(cp, mixed.p + size_t(sg.off) * h, nullptr, sg.n, layer, nullptr, trunk ? &sg.m->att[layer] : &sg.m->mtp_att,
+                                   &pre, aoB.p + size_t(sg.off) * heads * ad);
+                }
+            const bool oh = decode_half_input(cp, pf + "attn_output.weight", n, nullptr);
+            Device<__half> aoH(oh ? aoB.count : 1);
+            tqllm_cuda::fn_attention_gate(aoB.p, qgB.p, heads, ad, n, nullptr, oh ? aoH.p : nullptr);
+            { std::optional<Checkpoint::SharedInput> shared; if (oh) shared.emplace(cp, aoB.p, aoB.count, aoH.p);
+              cp.project(pf + "attn_output.weight", aoB.p, block.p, heads * ad, h, n); }
         } else {
             const int kh = cp.key_heads, vh = cp.value_heads, sd = cp.state_dim, channels = (2 * kh + vh) * sd;
             Device<float> qkvB(size_t(n) * channels), zB(size_t(n) * vh * sd), aB(size_t(n) * vh), bB(aB.count), roB(zB.count), gB(zB.count);
             {
-                const Checkpoint::SharedInput shared_in(cp, mixed.p, size_t(n) * h);
+                const Checkpoint::SharedInput shared_in(cp, mixed.p, size_t(n) * h, const_cast<__half *>(attn_h));
                 cp.project(pf + "attn_qkv.weight", mixed.p, qkvB.p, h, channels, n);
                 cp.project(pf + "attn_gate.weight", mixed.p, zB.p, h, vh * sd, n);
-                cp.project(pf + "ssm_alpha.weight", mixed.p, aB.p, h, vh, n);
-                cp.project(pf + "ssm_beta.weight", mixed.p, bB.p, h, vh, n);
+                project_alpha_beta(cp, pf, mixed.p, aB.p, bB.p, h, vh, n);
             }
+            // decode blocks (each under the chunked kernel's 64 rows): the recurrence of every sequence in one launch
+            bool one = segs->size() > 1 && segs->size() <= size_t(tqllm_cuda::GdnSeqs::kMax);
+            for (const auto & sg : *segs) one = one && sg.n < 64;
+            std::unique_ptr<Device<float>> convB; tqllm_cuda::GdnSeqs seqs; std::vector<tqllm_cuda::ScatterItem> saves;
+            if (one) convB = std::make_unique<Device<float>>(qkvB.count);
             for (const auto & sg : *segs) {
-                const GdnPre pre{qkvB.p + size_t(sg.off) * channels, zB.p + size_t(sg.off) * vh * sd, aB.p + size_t(sg.off) * vh, bB.p + size_t(sg.off) * vh};
+                GdnPre pre{qkvB.p + size_t(sg.off) * channels, zB.p + size_t(sg.off) * vh * sd, aB.p + size_t(sg.off) * vh, bB.p + size_t(sg.off) * vh};
+                if (one) { pre.conv = convB->p + size_t(sg.off) * channels; pre.off = sg.off; pre.defer = &seqs; pre.copies = &saves; }
                 recurrent_core(cp, nullptr, nullptr, sg.n, layer, nullptr, &sg.m->rec[layer], &pre, roB.p + size_t(sg.off) * vh * sd);
             }
-            tqllm_cuda::fn_gated_rms(roB.p, zB.p, cp.dense_device(pf + "ssm_norm.weight"), gB.p, vh, sd, n, float(cp.epsilon), nullptr);
-            cp.project(pf + "ssm_out.weight", gB.p, block.p, vh * sd, h, n);
+            if (!saves.empty()) tqllm_cuda::scatter_copy(saves.data(), int(saves.size()), nullptr);  // the batch's rollback saves, one launch
+            if (one) tqllm_cuda::fn_gdn_multi(convB->p, aB.p, bB.p, cp.dense_device(pf + "ssm_a"), cp.dense_device(pf + "ssm_dt.bias"), seqs,
+                                              roB.p, kh, vh, sd, float(cp.epsilon), nullptr);
+            const bool gh = decode_half_input(cp, pf + "ssm_out.weight", n, nullptr);
+            Device<__half> gH(gh ? gB.count : 1);
+            tqllm_cuda::fn_gated_rms(roB.p, zB.p, cp.dense_device(pf + "ssm_norm.weight"), gB.p, vh, sd, n, float(cp.epsilon), nullptr, gh ? gH.p : nullptr);
+            { std::optional<Checkpoint::SharedInput> shared; if (gh) shared.emplace(cp, gB.p, gB.count, gH.p);
+              cp.project(pf + "ssm_out.weight", gB.p, block.p, vh * sd, h, n); }
         }
     } else if (segs) {
         for (const auto & sg : *segs) {
@@ -194,8 +259,16 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             if (attention) attention_core(cp, mixed.p + o, block.p + o, sg.n, layer, nullptr, trunk ? &sg.m->att[layer] : &sg.m->mtp_att);
             else recurrent_core(cp, mixed.p + o, block.p + o, sg.n, layer, nullptr, &sg.m->rec[layer]);
         }
-    } else if (attention) attention_core(cp, mixed.p, block.p, n, layer, nullptr, attn ? attn : &att[layer], nullptr, nullptr, mixh ? mixh->p : nullptr, mixb ? mixb->p : nullptr);
-    else recurrent_core(cp, mixed.p, block.p, n, layer, nullptr, &rec[layer], nullptr, nullptr, mixh ? mixh->p : nullptr, mixb ? mixb->p : nullptr);
+    } else {
+        struct Side { explicit Side(bool v) { tl_side = v; } ~Side() { tl_side = false; } } on(side);  // the cores' branches
+        if (attention) attention_core(cp, mixed.p, block.p, n, layer, nullptr, attn ? attn : &att[layer], nullptr, nullptr, attn_h, mixb ? mixb->p : nullptr);
+        else recurrent_core(cp, mixed.p, block.p, n, layer, nullptr, &rec[layer], nullptr, nullptr, attn_h, mixb ? mixb->p : nullptr);
+    }
+    // TQLLM_DEBUG=capture_throw:L: a capture of layer L fails after its mixer core changed the host state (test of the rerun)
+    static const int throw_layer = tqllm::debug_cstr("capture_throw") ? std::atoi(tqllm::debug_cstr("capture_throw")) : -1;
+    if (capturing && layer == throw_layer) throw std::runtime_error("TQLLM_DEBUG=capture_throw");
+    const auto & ab = tqllm::flashnext::ablation();  // --ablate (fn_ablate.hpp); off: nothing below runs
+    if (ab.attn(layer)) tqllm_cuda::fn_ablate_rows(block.p, ab.dir(layer), ab.wa[size_t(layer)], h, n, nullptr);  // the attention / GDN output
     // a prefill sub-chunk writes its combined rows straight into the layer's wide rows (combine is elementwise, so in place
     // over the residual view is safe)
     float * comb = sink && !wb ? sink->wide + size_t(sink->off) * width : combined.p;
@@ -205,17 +278,49 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     else if (hc_rsh && comb_b) tqllm_cuda::hc_combine_norm_rs_h(residual->p, block.p, inject.p, comb_b, cp.dense_device(prefix + "hc_ffn_norm.weight"), rs->p, normh->p, h, c.hc, n, float(cp.epsilon), nullptr, inj_img);
     else if (hc_rsh) tqllm_cuda::hc_combine_norm_rs_h(residual->p, block.p, inject.p, comb, cp.dense_device(prefix + "hc_ffn_norm.weight"), rs->p, normh->p, h, c.hc, n, float(cp.epsilon), nullptr, inj_img);
     else {
-        tqllm_cuda::hc_combine(residual->p, block.p, inject.p, comb, h, c.hc, n, nullptr);
-        tqllm_cuda::hc_norm_bf16(comb, cp.dense_device(prefix + "hc_ffn_norm.weight"), norm.p, normb->p, h, c.hc, n, float(cp.epsilon), nullptr);
+        if (comb != residual->p) tqllm_cuda::hc_combine_norm_bf16(residual->p, block.p, inject.p, cp.dense_device(prefix + "hc_ffn_norm.weight"), comb, norm.p, normb->p, h, c.hc, n, float(cp.epsilon), nullptr);
+        else {
+            tqllm_cuda::hc_combine(residual->p, block.p, inject.p, comb, h, c.hc, n, nullptr);
+            tqllm_cuda::hc_norm_bf16(comb, cp.dense_device(prefix + "hc_ffn_norm.weight"), norm.p, normb->p, h, c.hc, n, float(cp.epsilon), nullptr);
+        }
     }
     // a prefill sub-chunk's FFN mixer writes the FP16 rows the experts and the shared expert read straight into the sink
     __half * ffn_h = hc_rsh && sink ? sink->xr + size_t(sink->off) * h : nullptr;
     if (hc_rsh) mix_device_h(cp, prefix + "hc_ffn_", normh->p, inj_img, n, mixed.p, inject.p, comb_b ? nullptr : comb, rs->p,
                              cp.dense_device(prefix + "hc_ffn_norm.weight"), ffn_h, nullptr, comb_b);
-    else mix_device(cp, prefix + "hc_ffn_", norm.p, n, mixed.p, inject.p, normb->p,
-                    hc_rs ? comb : nullptr, hc_rs ? rs->p : nullptr, hc_rs ? cp.dense_device(prefix + "hc_ffn_norm.weight") : nullptr);
+    __half * ffn_img = nullptr;  // the FP16 image of the FFN input (fused up + mix), for the experts and the shared expert
+    if (!hc_rsh && mix_device(cp, prefix + "hc_ffn_", norm.p, n, mixed.p, inject.p, normb->p,
+                              hc_rs ? comb : nullptr, hc_rs ? rs->p : nullptr, hc_rs ? cp.dense_device(prefix + "hc_ffn_norm.weight") : nullptr, branch,
+                              mix_img[1] ? mix_img[1]->p : nullptr)) ffn_img = mix_img[1]->p;
+    Device<float> sg(size_t(n) * c.shared_ff), su(sg.count), sa(sg.count), sd(size_t(n) * h), fo(size_t(n) * h);
+    auto shared_expert = [&](__half * have = nullptr, float * out = nullptr, cudaStream_t st = nullptr) {
+        const Checkpoint::SharedInput shared_in(cp, mixed.p, size_t(n) * h, have);
+        const Checkpoint::OnStream on(cp, st);
+        cp.project(prefix + "ffn_gate_shexp.weight", mixed.p, sg.p, h, c.shared_ff, n);
+        cp.project(prefix + "ffn_up_shexp.weight", mixed.p, su.p, h, c.shared_ff, n);
+        // the down projection reads the FP16 image the SwiGLU writes (decode blocks)
+        const bool sh = decode_half_input(cp, prefix + "ffn_down_shexp.weight", n, nullptr);
+        Device<__half> saH(sh ? sa.count : 1);
+        tqllm_cuda::fn_swiglu_f32(sg.p, su.p, sa.p, int64_t(sg.count), st, sh ? saH.p : nullptr);
+        std::optional<Checkpoint::SharedInput> shared_down; if (sh) shared_down.emplace(cp, sa.p, sa.count, saH.p);
+        cp.project(prefix + "ffn_down_shexp.weight", sa.p, out ? out : sd.p, c.shared_ff, h, n);
+    };
+    // one FP16 copy of the FFN input for the shared and the routed experts; with a side branch the shared expert runs
+    // there beside the router, the top-k and the routed experts (joined before the combine)
+    auto ffn_input_h = [&] {  // the FFN input's FP16 image: the mixer's when it wrote one, else a conversion (same values)
+        if (ffn_img) return std::make_unique<Device<__half>>(Device<__half>::View{}, ffn_img, mixed.count);
+        auto x = std::make_unique<Device<__half>>(mixed.count);
+        tqllm_cuda::vis_f32_to_h(mixed.p, x->p, int64_t(mixed.count), nullptr);
+        return x;
+    };
+    std::unique_ptr<Device<__half>> xr_side;
+    if (branch && full_slots) {
+        xr_side = ffn_input_h();
+        shared_expert(xr_side->p, nullptr, branch->fork());
+    }
     Device<float> logits(size_t(n) * (c.experts + 1)), weights(size_t(n) * c.topk), shared_weights(n);
-    Device<int> routed(weights.count);
+    Device<int> route_ids(2 * weights.count);  // the routed ids, then the next layer's predicted ids: one readback for both
+    Device<int> routed(Device<int>::View{}, route_ids.p, weights.count);
     // cp.run.predict_n (4; 6 with adaptive drafts): next-layer prediction (prefetch) for verify blocks of up to N tokens; above 4 the routers
     // run unfused (placement only: the output does not change)
     const int predict_n = cp.run.predict_n;
@@ -246,48 +351,28 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     }
     std::unique_ptr<Device<int>> next_ids;
     if (predict) {
-        Device<float> nw(size_t(n) * c.topk), nsw(n); next_ids = std::make_unique<Device<int>>(nw.count);
+        Device<float> nw(size_t(n) * c.topk), nsw(n); next_ids = std::make_unique<Device<int>>(Device<int>::View{}, route_ids.p + weights.count, nw.count);
         if (fused) tqllm_cuda::moe_topk2(logits.p, routed.p, weights.p, shared_weights.p, nl->p, next_ids->p, nw.p, nsw.p, c.experts, c.topk, n, 1.f, nullptr);
         else {
             tqllm_cuda::moe_topk(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, nullptr);
             tqllm_cuda::moe_topk(nl->p, next_ids->p, nw.p, nsw.p, c.experts, c.topk, n, 1.f, nullptr);
         }
     } else tqllm_cuda::moe_topk(logits.p, routed.p, weights.p, shared_weights.p, c.experts, c.topk, n, 1.f, nullptr);
+    if (trunk && !capturing && tqllm::flashnext::moe_dump_wants(layer))  // TQLLM_DEBUG=moe_dump (fn_moe_dump.hpp)
+        tqllm::flashnext::moe_dump_write(layer, n, h, c.topk, mixed.get(), routed.get(), weights.get(), shared_weights.get());
     auto end_capture = [&] {
         if (!capturing) return;
         capturing = false;
         cudaGraph_t cg = nullptr;
         const cudaError_t e = cudaStreamEndCapture(cudaStreamPerThread, &cg);
         if (e != cudaSuccess || !cg) throw std::runtime_error(std::string("CUDA graph: capture of layer ") + std::to_string(layer) + " failed: " + cudaGetErrorString(e));
-        size_t nodes = 0; ck(cudaGraphGetNodes(cg, nullptr, &nodes));
         const bool ple = trunk && ple_rows && std::find(c.ple_layers.begin(), c.ple_layers.end(), layer) != c.ple_layers.end();
         const int kind = !trunk ? -1 : (attention ? 2 * c.compress_ratios[layer] : 0) + ple;
-        // an exec still queued on the GPU (another layer's launch) is not updated: each shape keeps a few, one per launch in flight
-        auto & pool = graphs[GraphKey{this, kind, n, nodes}];
-        GraphSlot * slot = nullptr;
-        for (auto & g : pool) if (cudaEventQuery(g.done) == cudaSuccess) { slot = &g; break; }
-        if (!slot && pool.size() < 8) { pool.push_back({}); slot = &pool.back(); ck(cudaEventCreateWithFlags(&slot->done, cudaEventDisableTiming)); }
-        if (!slot) { slot = &pool.front(); ck(cudaEventSynchronize(slot->done)); }
-        if (slot->exec) {
-            cudaGraphExecUpdateResultInfo info;
-            if (cudaGraphExecUpdate(slot->exec, cg, &info) != cudaSuccess) { cudaGetLastError(); ck(cudaGraphExecDestroy(slot->exec)); slot->exec = nullptr; }
-        }
-        if (!slot->exec) ck(cudaGraphInstantiate(&slot->exec, cg, 0));
-        ck(cudaGraphDestroy(cg));
-        ck(cudaGraphLaunch(slot->exec, cudaStreamPerThread));
-        ck(cudaEventRecord(slot->done, cudaStreamPerThread));
+        g_decode_graphs.launch(graph_owner, kind, n, cg, cudaStreamPerThread);
         };
     if (!full_slots) end_capture();
     using clk = std::chrono::steady_clock; auto h0 = clk::now();
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    Device<float> sg(size_t(n) * c.shared_ff), su(sg.count), sa(sg.count), sd(size_t(n) * h), fo(size_t(n) * h);
-    auto shared_expert = [&](__half * have = nullptr, float * out = nullptr) {
-        const Checkpoint::SharedInput shared_in(cp, mixed.p, size_t(n) * h, have);
-        cp.project(prefix + "ffn_gate_shexp.weight", mixed.p, sg.p, h, c.shared_ff, n);
-        cp.project(prefix + "ffn_up_shexp.weight", mixed.p, su.p, h, c.shared_ff, n);
-        tqllm_cuda::fn_swiglu_f32(sg.p, su.p, sa.p, int64_t(sg.count), nullptr);
-        cp.project(prefix + "ffn_down_shexp.weight", sa.p, out ? out : sd.p, c.shared_ff, h, n);
-    };
     if (sink) {
         const size_t o = size_t(sink->off);
         if (wb) { if (!comb_b) tqllm_cuda::wide_pack(comb, wb, int64_t(n) * width, nullptr); }
@@ -300,6 +385,14 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         shared_expert(sink->xr + o * h, sink->sd + o * h);  // the same FP16 rows (no second conversion)
         return;
     }
+    // the routed experts' rows, the shared expert and the hyper-connection combine of this layer's output in one launch
+    // (fn_moe_hc_combine_to: fn_moe_combine then hc_combine, the same values); the waves and --split paths keep the pair
+    std::unique_ptr<Device<float>> updated;
+    auto moe_out = [&](const __nv_bfloat16 * ed) {
+        if (ab.ffn(layer)) { tqllm_cuda::fn_moe_combine(ed, weights.p, sd.p, shared_weights.p, fo.p, h, c.topk, n, nullptr); return; }  // the pair below
+        updated = std::make_unique<Device<float>>(size_t(width) * n);
+        tqllm_cuda::fn_moe_hc_combine_to(ed, weights.p, sd.p, shared_weights.p, inject.p, combined.p, updated->p, h, c.topk, c.hc, n, nullptr);
+    };
     // TQFN_PREFILL_WAVES (default on): a prefill chunk that routes to more experts than the cache holds runs its MoE in
     // waves of at most `slots` experts; each expert is loaded once per layer per chunk (not once per small chunk).
     std::vector<int> wave_ids;
@@ -308,7 +401,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // with the slot count (F2: a 23-token prompt ran waves at 140 slots and split at 150 in layer 1)
     // F39 rule (decode_rules.hpp): a verify block takes the split path whenever its distinct experts fit
     constexpr bool old_rule = false;  // F39 rule: np > 1 text equals np 1
-    if (trunk && (cp.rt.hot_map || n * c.topk > cache.slots(layer) || (!spec && n > 1))) {  // incl. the short last chunk of a prompt
+    if (trunk && tqllm::flashnext::reads_routes_for_waves(cp.rt.hot_map, full_slots != nullptr, n, c.topk, cache.slots(layer), spec)) {  // incl. the short last chunk of a prompt
         wave_ids = routed.get();
         if(predict && cp.rt.hot_map && cp.cold_prefetch)cp.cold_prefetch(layer+1,next_ids->get());
         if (cp.rt.hot_map) for (int id : wave_ids) if (id < 0 || id >= c.experts) {
@@ -405,24 +498,44 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                         " gate=" + std::to_string(eb) + " up=" + std::to_string(eu_bad));
             }
         }
-    } else if (full_slots) {
-        const int A = n * c.topk; constexpr int DS = tqllm_cuda::kDedupStride;
+    } else if (ep_on) {
+        // --split experts, rank 0: rank 1 computes its half of the assignments (src/experts/expert_parallel.hpp); the
+        // combine runs in the one-box order (test ep_split: bit-identical to the branch below)
+        const int A = n * c.topk;
         Device<__half> xr(mixed.count);
         tqllm_cuda::vis_f32_to_h(mixed.p, xr.p, int64_t(mixed.count), nullptr); shared_expert(xr.p);
+        end_capture();  // the exchanges run eagerly between this layer's graph and the next
+        const cudaStream_t s = cudaStreamPerThread;
+        Device<__nv_bfloat16> ed(size_t(A) * h);
+        ep->exchange(layer, xr.p, n, routed.p, full_slots, ed.p, s);
+        tqllm_cuda::fn_moe_combine(ed.p, weights.p, sd.p, shared_weights.p, fo.p, h, c.topk, n, s);
+        cache.add_device_counters(uint64_t(A), 0, 0, 0);
+    } else if (full_slots) {
+        const int A = n * c.topk; constexpr int DS = tqllm_cuda::kDedupStride;
+        std::unique_ptr<Device<__half>> xr_own;
+        if (!xr_side) { xr_own = ffn_input_h(); shared_expert(xr_own->p); }
+        const Device<__half> & xr = xr_side ? *xr_side : *xr_own;
         const Mat mg = cache.bank_mat(layer, 0), mu = cache.bank_mat(layer, 1), md = cache.bank_mat(layer, 2);
         const bool dedup_gu = n > 1 && mg.fmt->has_expert_dedup() && mu.fmt->has_expert_dedup(), dedup_dn = n > 1 && md.fmt->has_expert_dedup();
         Device<int> maps(size_t(A) * (1 + 2 * DS));
         int * slots_p = maps.p, * gu = maps.p + A, * dn = gu + size_t(A) * DS;
+        // --exact off: the split path's tail skip (decode_rules.hpp tail_skip_targets) on the device, so a layer gives the same
+        // output whether or not its bank holds every expert (the path follows the bank, the text must not)
+        if (trunk) tqllm_cuda::moe_tail_skip(routed.p, weights.p, n, c.topk, tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split)),
+                                             tqllm::flashnext::kTailSkipRenorm, nullptr);
         tqllm_cuda::moe_dedup_maps(routed.p, full_slots, A, c.topk, slots_p, dedup_gu ? gu : nullptr, dedup_dn ? dn : nullptr, A, nullptr);
         Device<__nv_bfloat16> eg(size_t(A) * c.expert_ff), eu(eg.count), ed(size_t(A) * h);
         Device<__half> ax(eg.count);
         if (dedup_gu && mg.fmt == mu.fmt) mg.fmt->expert_matvec_dedup2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, gu, A, nullptr);
         else if (dedup_gu) { mg.fmt->expert_matvec_dedup(mg, xr.p, eg.p, c.expert_ff, gu, A, nullptr); mu.fmt->expert_matvec_dedup(mu, xr.p, eu.p, c.expert_ff, gu, A, nullptr); }
+        // one row: gate and up in one launch (grid z = 2: the same blocks and per-row math as two launches, test-moe-device pair_test)
+        else if (mg.fmt == mu.fmt && mg.fmt->u4h_id() >= 0) mg.fmt->expert_matvec2(mg, mu, xr.p, eg.p, eu.p, c.expert_ff, slots_p, n, c.topk, nullptr);
         else { mg.fmt->expert_matvec(mg, xr.p, eg.p, c.expert_ff, slots_p, n, c.topk, false, nullptr); mu.fmt->expert_matvec(mu, xr.p, eu.p, c.expert_ff, slots_p, n, c.topk, false, nullptr); }
         tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(eg.count), nullptr);
         if (dedup_dn) md.fmt->expert_matvec_dedup(md, ax.p, ed.p, h, dn, A, nullptr);
         else md.fmt->expert_matvec(md, ax.p, ed.p, h, slots_p, n, c.topk, true, nullptr);
-        tqllm_cuda::fn_moe_combine(ed.p, weights.p, sd.p, shared_weights.p, fo.p, h, c.topk, n, nullptr);
+        if (branch) branch->join();
+        moe_out(ed.p);
         cache.add_device_counters(uint64_t(A), 0, 0, 0);
     } else if (cache.split()) {
         // Shared expert and hit experts run while the host prepares the cache and misses land on the miss stream.
@@ -434,11 +547,12 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         static cudaEvent_t routed_done = [] { cudaEvent_t e; ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); return e; }();
         ck(cudaEventRecord(routed_done, nullptr)); ck(cudaStreamWaitEvent(ids_stream, routed_done, 0));
         const cudaStream_t cs = ids_stream;
-        ck(cudaMemcpyAsync(ids_host.p, routed.p, size_t(A) * 4, cudaMemcpyDeviceToHost, cs));
-        if (predict) ck(cudaMemcpyAsync(ids_host.p + A, next_ids->p, size_t(A) * 4, cudaMemcpyDeviceToHost, cs));
+        ck(cudaMemcpyAsync(ids_host.p, routed.p, size_t(predict ? 2 : 1) * A * 4, cudaMemcpyDeviceToHost, cs));
         static cudaEvent_t ids_ready = [] { cudaEvent_t e; ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); return e; }();
-        static const int cpu_miss = tqllm::flashnext::cpu_miss_threads(std::getenv("TQFN_CPU_MISS") ? std::atoi(std::getenv("TQFN_CPU_MISS")) : -1,
-                                                                       cp.run.exact, int(std::thread::hardware_concurrency()));  // decode_rules.hpp
+        static const int cpu_miss = tqllm::flashnext::cpu_miss_threads(tqllm::flashnext::cpu_miss_env(),
+                                                                       cp.run.exact, int(std::thread::hardware_concurrency()),
+                                                                       cp.run.small_card && cp.run.parallel, tqllm::flashnext::kCpuMissPoolBuilt,
+                                                                       cache.host_tier() != nullptr, !cp.run.parallel && !cp.run.small_card);  // decode_rules.hpp
         static std::unique_ptr<CpuMissPool> cpu_pool = cpu_miss > 0 ? std::make_unique<CpuMissPool>(cpu_miss, h, c.expert_ff) : nullptr;
         const bool miss_driven = cpu_pool && !cp.run.small_card;  // decode_rules.hpp runs_on_cpu
         static int cpu_budget = tqllm::flashnext::kCpuMissBudget, calls_at_zero = 0;  // decode_rules.hpp next_cpu_budget
@@ -446,27 +560,39 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         static float * x_host = nullptr; static __nv_bfloat16 * cpu_out = nullptr;
         if (miss_driven && trunk && cpu_budget <= 0) { ++calls_at_zero; if ((cpu_budget = tqllm::flashnext::next_cpu_budget(0, false, calls_at_zero)) > 0) calls_at_zero = 0; }
         const int pool_rows = cp.run.small_card ? tqllm::flashnext::kCpuPoolRows : tqllm::flashnext::kCpuPoolMaxRows;
-        const bool use_cpu = cpu_pool && trunk && n <= pool_rows && (!miss_driven || cpu_budget > 0);
+        // FNT trellis layers have no fast CPU decoder (dequantize_host is the bit-serial reference): their misses stay on the GPU
+        const bool cpu_fmt = !gguf_is_fnt(cache.bank_mat(layer, 0).type) && !gguf_is_fnt(cache.bank_mat(layer, 2).type);
+        const bool use_cpu = cpu_pool && trunk && cpu_fmt && n <= pool_rows && (!miss_driven || cpu_budget > 0);
         if (use_cpu) {
             if (!x_host) { ck(cudaMallocHost(reinterpret_cast<void **>(&x_host), size_t(pool_rows) * h * 4));
                            ck(cudaMallocHost(reinterpret_cast<void **>(&cpu_out), size_t(pool_rows) * c.topk * h * 2)); }
             ck(cudaMemcpyAsync(x_host, mixed.p, size_t(n) * h * 4, cudaMemcpyDeviceToHost, cs));
         }
         ck(cudaEventRecord(ids_ready, cs));
-        Device<__half> xr(mixed.count);  // one FP16 copy of the FFN input for the shared and routed experts
-        tqllm_cuda::vis_f32_to_h(mixed.p, xr.p, int64_t(mixed.count), nullptr); shared_expert(xr.p);
+        const auto xr_own = ffn_input_h(); const Device<__half> & xr = *xr_own;  // one FP16 copy of the FFN input for the shared and routed experts
+        shared_expert(xr.p);
         ck(cudaEventSynchronize(ids_ready)); auto h1 = clk::now();
         std::vector<int> routed_ids(ids_host.p, ids_host.p + A);
-        // TQFN_TAIL_SKIP=R (APPROXIMATE, changes the output; idea: Strata v0.1.42 route-tail-skip): an expert that is
-        // not resident and that every token of this call ranks R-th or lower is neither copied nor computed. Its
-        // assignments get weight 0 (other weights unchanged) and point at the token's first choice (computed anyway).
-        static const int tail_skip = std::getenv("TQFN_TAIL_SKIP") ? std::atoi(std::getenv("TQFN_TAIL_SKIP")) : 0;
+        // --exact off: tail skip (approximate; idea: Strata v0.1.42 route-tail-skip): a token's assignments of rank R or lower
+        // get weight 0 (other weights unchanged) and point at the token's first choice (computed anyway), resident or not and
+        // whatever the other rows route (decode_rules.hpp tail_skip_targets); an expert no row keeps is not copied.
+        const int tail_skip = tqllm::flashnext::tail_skip_rank(cp.run.exact, bool(cp.run.split));
+        const int * skip_mask = nullptr;  // per assignment: skipped (for the CPU pool below)
         if (tail_skip > 0 && trunk) {  // decode_rules.hpp tail_skip_targets: any verify block size
-            const auto to = tqllm::flashnext::tail_skip_targets(routed_ids, c.topk, tail_skip, [&](int e) { return cache.resident(layer, e); });
-            static uint64_t skipped = 0;
-            static struct Report { ~Report() { std::printf("TAIL_SKIP assignments skipped %llu\n", (unsigned long long) skipped); } } report;
-            for (size_t a = 0; a < to.size(); ++a) if (to[a] >= 0) {
-                routed_ids[a] = to[a]; ck(cudaMemsetAsync(weights.p + a, 0, sizeof(float), nullptr)); ++skipped;
+            const auto to = tqllm::flashnext::tail_skip_targets(routed_ids, c.topk, tail_skip);
+            static uint64_t skipped = 0, seen = 0;
+            static struct Report { ~Report() { std::printf("TAIL_SKIP assignments skipped %llu of %llu\n", (unsigned long long) skipped, (unsigned long long) seen); } } report;
+            // the mask goes up from this layer's own pinned buffer (rewritten one step later, after this layer's routed-id sync)
+            static std::vector<PinnedInts> skip_host(c.layers + 1); auto & sk = skip_host[layer]; sk.need(size_t(A));
+            int any = 0; seen += uint64_t(A);
+            for (int a = 0; a < A; ++a) { sk.p[a] = to[size_t(a)] >= 0; if (sk.p[a]) { routed_ids[size_t(a)] = to[size_t(a)]; ++skipped; any = 1; } }
+            skip_mask = sk.p;
+            // the device mask is this layer's own buffer: the step's arena temporaries keep the same offsets with or without a skip
+            static std::vector<std::pair<int *, size_t>> skip_dev(c.layers + 1); auto & sd = skip_dev[layer];
+            if (any) {
+                if (sd.second < size_t(A)) { if (sd.first) ck(cudaFree(sd.first)); ck(cudaMalloc(reinterpret_cast<void **>(&sd.first), size_t(A) * 4)); sd.second = size_t(A); }
+                ck(cudaMemcpyAsync(sd.first, sk.p, size_t(A) * 4, cudaMemcpyHostToDevice, nullptr));
+                tqllm_cuda::moe_skip_weights(weights.p, sd.first, n, c.topk, tqllm::flashnext::kTailSkipRenorm, nullptr);
             }
         }
         if (static FILE * dump = tqllm::debug_cstr("route_dump") ? std::fopen(tqllm::debug_cstr("route_dump"), "ab") : nullptr; dump && trunk) {
@@ -477,6 +603,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             const int32_t hdr[3] = {layer, n, predict ? A : 0}; std::fwrite(hdr, 4, 3, dump);
             std::fwrite(routed_ids.data(), 4, routed_ids.size(), dump);
             if (predict) std::fwrite(ids_host.p + A, 4, size_t(A), dump);
+            std::fflush(dump);  // a server stopped by its scope keeps the whole trace
         }
         // TQFN_CPU_MISS: a non-resident expert goes to the CPU pool; its GPU assignment points at a resident expert of the
         // same token (output row overwritten before the combine), so the cache neither copies nor inserts it.
@@ -486,7 +613,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             std::vector<CpuMissPool::Job> jobs; std::map<int, int> job_of;
             for (int a = 0; a < A; ++a) {
                 const int e = routed_ids[a], t = a / c.topk;
-                if (!tqllm::flashnext::runs_on_cpu(layer, e, cache.resident(layer, e), true, miss_driven)) continue;
+                const bool on_cpu = tqllm::flashnext::runs_on_cpu(layer, e, cache.resident(layer, e), true, miss_driven);
+                if (!on_cpu) continue;
                 int sub = -1;
                 for (int q = 0; q < c.topk && sub < 0; ++q) if (cache.resident(layer, routed_ids[t * c.topk + q])) sub = routed_ids[t * c.topk + q];
                 // nothing resident for this token: any resident expert of the layer is the placeholder (its output row is
@@ -495,6 +623,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                                if (r < 0 || !cache.resident(layer, r)) { r = -1; for (int x = 0; x < c.experts && r < 0; ++x) if (cache.resident(layer, x)) r = x; }
                                sub = r; }
                 if (sub < 0) sub = e;  // nothing resident in the whole layer: the expert loads as a miss (its CPU row still overwrites it)
+                // a skipped assignment (weight 0) takes the placeholder without a CPU column (decode_rules.hpp cpu_column)
+                if (!tqllm::flashnext::cpu_column(skip_mask && skip_mask[a], on_cpu)) { routed_ids[a] = sub; continue; }
                 // at most cpu_max distinct experts per layer call on the CPU, the rest are GPU misses
                 const int cpu_max = cp.run.small_card ? 5 : cpu_budget;  // distinct experts per layer call on the CPU pool (miss-driven: adaptive)
                 if (!job_of.count(e) && int(jobs.size()) >= cpu_max) continue;
@@ -606,6 +736,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                 u.fmt->expert_matvec_dedup(u, xr.p, eu.p, c.expert_ff, dmap[part], groups[part], nullptr);
                 return;
             }
+            // one row: gate and up in one launch (grid z = 2, per row the two launches' math: test-moe-device pair_test)
+            if (m.fmt == u.fmt && m.fmt->u4h_id() >= 0) { m.fmt->expert_matvec2(m, u, xr.p, eg.p, eu.p, c.expert_ff, which, n, c.topk, nullptr); return; }
             m.fmt->expert_matvec(m, xr.p, eg.p, c.expert_ff, which, n, c.topk, false, nullptr);
             u.fmt->expert_matvec(u, xr.p, eu.p, c.expert_ff, which, n, c.topk, false, nullptr);
         };
@@ -636,7 +768,18 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             for (auto [a, r] : cpu_rows) items.push_back({reinterpret_cast<const char *>(cpu_out + size_t(r) * h), reinterpret_cast<char *>(ed.p + size_t(a) * h), size_t(h) * 2});
             tqllm_cuda::scatter_copy(items.data(), int(items.size()), nullptr, 1);
         }
-        tqllm_cuda::fn_moe_combine(ed.p, weights.p, sd.p, shared_weights.p, fo.p, h, c.topk, n, nullptr);
+        // TQLLM_DEBUG=moe_nan: every routed-expert output row of the split path checked for non-finite values (synchronises
+        // each layer call; one line per bad call with its rows and hit / miss counts, and a total at exit)
+        if (static const bool nan_check = tqllm::debug_on("moe_nan"); nan_check) {
+            static uint64_t calls = 0, bad_calls = 0, mixed_one = 0;
+            static struct Report { ~Report() { std::fprintf(stderr, "MOE_NAN split calls %llu, one-row hit+miss %llu, with non-finite expert rows %llu\n",
+                                                            (unsigned long long) calls, (unsigned long long) mixed_one, (unsigned long long) bad_calls); } } report;
+            ++calls; mixed_one += n == 1 && hit_n && miss_n;
+            const auto v = ed.get(); size_t bad = 0;
+            for (const auto & x : v) bad += !std::isfinite(float(x));
+            if (bad) { ++bad_calls; std::fprintf(stderr, "MOE_NAN layer %d n %d hits %d misses %d: %zu of %zu expert outputs non-finite\n", layer, n, hit_n, miss_n, bad, v.size()); }
+        }
+        moe_out(ed.p);
         constexpr bool cpu_refill = false;
         if (cpu_refill && !cpu_experts.empty()) {  // the cache still learns the experts the CPU served (copies after this layer)
             cache.set_prefetch_strict(1 << 30); cache.prefetch(layer, cpu_experts, copy_stream);
@@ -650,7 +793,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         if (predict) cache.prefetch(layer + 1, next_ids->get(), copy_stream);
         const auto h3 = clk::now();
         g_host_ms[0] += ms(h0, h1); g_host_ms[1] += ms(h1, h2); g_host_ms[2] += ms(h2, h3);
-        Device<__half> xr(mixed.count); tqllm_cuda::vis_f32_to_h(mixed.p, xr.p, int64_t(mixed.count), nullptr);
+        const auto xr_own = ffn_input_h(); const Device<__half> & xr = *xr_own;
         Device<__nv_bfloat16> eg(size_t(n) * c.topk * c.expert_ff), eu(eg.count), ed(size_t(n) * c.topk * h);
         Device<__half> ax(eg.count);
         // Formats without a grouped expert kernel (MTP's Q8_0 -> I8H): one row-sliced matvec per assignment.
@@ -725,12 +868,19 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         else { run(mg, kg, xr.p, eg.p, c.expert_ff, h, false); run(mu, ku, xr.p, eu.p, c.expert_ff, h, false); }
         tqllm_cuda::fn_swiglu_bf16_h(eg.p, eu.p, ax.p, int64_t(eg.count), nullptr);
         run(md, kd, ax.p, ed.p, h, c.expert_ff, true);
-        shared_expert();
-        tqllm_cuda::fn_moe_combine(ed.p, weights.p, sd.p, shared_weights.p, fo.p, h, c.topk, n, nullptr);
+        shared_expert(xr.p);
+        moe_out(ed.p);
     }
-    auto updated = std::make_unique<Device<float>>(size_t(width) * n);
-    tqllm_cuda::hc_combine(combined.p, fo.p, inject.p, updated->p, h, c.hc, n, nullptr); residual = std::move(updated);
+    if (!updated) {
+        if (ab.ffn(layer)) tqllm_cuda::fn_ablate_rows(fo.p, ab.dir(layer), ab.wf[size_t(layer)], h, n, nullptr);  // the FFN output
+        updated = std::make_unique<Device<float>>(size_t(width) * n);
+        tqllm_cuda::hc_combine(combined.p, fo.p, inject.p, updated->p, h, c.hc, n, nullptr);
+    }
+    // every hyper-connection stream of the updated rows
+    if (ab.stream(layer)) tqllm_cuda::fn_ablate_rows(updated->p, ab.sdir(layer), ab.ws[size_t(layer)], h, n * c.hc, nullptr, ab.sdir_count());
+    residual = std::move(updated);
     end_capture();
+    if (ep) ep->after_layer(layer);
 }
 
 void DecodeModel::router(const std::string & prefix, const float * x, float * logits, int n) {
@@ -775,4 +925,38 @@ void DecodeModel::router(const std::string & prefix, const float * x, float * lo
         tqllm_cuda::fn_gemv_f32_tokens_ld(cp.dense_device(prefix + "ffn_gate_inp.weight"), x, logits, c.experts, h, n, c.experts + 1, nullptr);
         tqllm_cuda::fn_gemv_f32_tokens_ld(cp.dense_device(prefix + "ffn_gate_inp_shexp.weight"), x, logits + c.experts, 1, h, n, c.experts + 1, nullptr);
     }
+}
+
+// Flash-Next's expert shard (src/experts/expert_parallel.hpp): its banks, and one compute both ranks run on the same rows
+// (dedup maps -> gate / up -> SwiGLU -> down, as the one-box branch), with scratch for the largest forward
+tqllm::ExpertShard flashnext_expert_shard(const Checkpoint & cp, MixedExpertCache & cache) {
+    const auto & c = cp.config; const int h = c.hidden, ff = c.expert_ff; constexpr int DS = tqllm_cuda::kDedupStride;
+    tqllm::ExpertShard sh; sh.layers = c.layers; sh.hidden = h; sh.topk = c.topk; sh.max_assignments = 1024;
+    sh.can_split = [&cache](int layer) {
+        for (int p = 0; p < 3; ++p) if (!cache.bank_mat(layer, p).fmt->has_expert_dedup()) return false;
+        return true;
+    };
+    sh.full_bank = [&cache](int layer, std::vector<int> & slot_of) { return cache.full_bank(layer, slot_of); };
+    // built in place (make_shared with the sizes): a Scratch copied from a temporary freed its buffers when the temporary
+    // died (the copy kept dangling pointers: an illegal access on the first helped forward)
+    struct Scratch {
+        Device<int> maps; Device<__nv_bfloat16> eg, eu; Device<__half> ax;
+        Scratch(size_t A, size_t ff, size_t ds) : maps(A * (1 + 2 * ds)), eg(A * ff), eu(A * ff), ax(A * ff) {}
+        Scratch(const Scratch &) = delete; Scratch & operator=(const Scratch &) = delete;
+    };
+    const size_t A = size_t(sh.max_assignments);
+    PersistentAlloc keep;  // the shard's scratch lives as long as the shard: never the per-step decode arena (an arena
+                           // block is reused by the next step: a helped 8-row forward read overwritten maps, 2 of 112 replies)
+    auto sc = std::make_shared<Scratch>(A, size_t(ff), size_t(DS));
+    const int topk = c.topk;
+    sh.compute = [&cache, sc, topk, h, ff](int layer, const __half * x, const int * local, int A, const int * slots, __nv_bfloat16 * y, cudaStream_t s) {
+        const Mat mg = cache.bank_mat(layer, 0), mu = cache.bank_mat(layer, 1), md = cache.bank_mat(layer, 2);
+        int * slots_p = sc->maps.p, * gu = slots_p + A, * dn = gu + size_t(A) * DS;
+        tqllm_cuda::moe_dedup_maps(local, slots, A, topk, slots_p, gu, dn, A, s);
+        if (mg.fmt == mu.fmt) mg.fmt->expert_matvec_dedup2(mg, mu, x, sc->eg.p, sc->eu.p, ff, gu, A, s);
+        else { mg.fmt->expert_matvec_dedup(mg, x, sc->eg.p, ff, gu, A, s); mu.fmt->expert_matvec_dedup(mu, x, sc->eu.p, ff, gu, A, s); }
+        tqllm_cuda::fn_swiglu_bf16_h(sc->eg.p, sc->eu.p, sc->ax.p, int64_t(A) * ff, s);
+        md.fmt->expert_matvec_dedup(md, sc->ax.p, y, h, dn, A, s);
+    };
+    return sh;
 }

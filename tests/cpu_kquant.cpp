@@ -1,0 +1,201 @@
+// CPU K-quant expert matvec (src/experts/cpu_kquant.hpp): the AVX2 path equals the portable one, both stay within the
+// int8-activation error of an fp32 dot on dequantize_host's values, for Q2_K .. Q6_K; speed on an expert-sized matrix.
+#include "../src/experts/cpu_kquant.hpp"
+#include "dequant.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+static int failures = 0;
+int main() {
+    std::mt19937 rng(7);
+    const int rows = 64, cols = 4096;
+    {
+        // The last Inkling activation block is short. Its unused group sums
+        // must be zero, including when the output object is reused.
+        const int width = 1152;
+        std::vector<float> activations(width);
+        for (auto & value : activations) value = float(int(rng() % 4097) - 2048) / 512.f;
+        std::fill_n(activations.begin(), 256, 0.f);
+        tqllm::cpu::Xq xq;
+        xq.sum16.assign(80, -1);
+        tqllm::cpu::quantize_x(activations.data(), width, xq);
+        for (int offset = 0; offset < width; offset += 256) {
+            const int n = std::min(256, width - offset);
+            float maxabs = 0;
+            for (int j = 0; j < n; ++j) maxabs = std::max(maxabs, std::abs(activations[offset + j]));
+            const float scale = maxabs / 127.f;
+            const float inv = scale > 0.f ? 1.f / scale : 0.f;
+            bool same = scale == xq.d[offset / 256];
+            for (int g = 0; g < 16; ++g) {
+                int sum = 0;
+                for (int j = g * 16; j < (g + 1) * 16 && j < n; ++j) {
+                    const long v = std::clamp(std::lrintf(activations[offset + j] * inv), -127l, 127l);
+                    same &= v == xq.q[offset + j];
+                    sum += int(v);
+                }
+                same &= sum == xq.sum16[offset / 16 + g];
+            }
+            if (!same) {
+                std::fprintf(stderr, "FAIL Inkling activation quantization block %d\n", offset / 256);
+                ++failures;
+            }
+        }
+    }
+
+    for (uint32_t type : {10u, 11u, 12u, 13u, 14u}) {
+        const int64_t rb = tqllm::cpu::kq_row_bytes(type, cols);
+        std::vector<uint8_t> W(size_t(rb * rows));
+        for (auto & b : W) b = uint8_t(rng());
+        const int bb = int(rb / (cols / 256));
+        for (int64_t blk = 0; blk < int64_t(W.size()) / bb; ++blk) {  // sane fp16 scales (random bytes can be inf / nan)
+            uint8_t * p = W.data() + blk * bb;
+            const uint16_t d = uint16_t(0x1400 + rng() % 0x0800), m = uint16_t(0x1000 + rng() % 0x0800);
+            const int off = type == 10 ? 80 : type == 11 ? 108 : type == 14 ? 208 : 0;
+            std::memcpy(p + off, &d, 2);
+            if (type != 11 && type != 14) std::memcpy(p + off + 2, &m, 2);
+        }
+        std::vector<float> x(cols), wrow(cols);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        for (auto & v : x) v = nd(rng);
+        tqllm::cpu::Xq xq;
+        tqllm::cpu::quantize_x(x.data(), cols, xq);
+        std::vector<float> fast(rows), ref(rows);
+        tqllm::cpu::kq_matvec(type, W.data(), cols, xq, 0, rows, fast.data());
+        tqllm::cpu::kq_matvec_scalar(type, W.data(), cols, xq, 0, rows, ref.data());
+        double worst = 0, scale = 0;
+        for (int r = 0; r < rows; ++r) {
+            tqllm::dequantize_host(type, W.data() + r * rb, wrow.data(), cols);
+            double exact = 0;
+            for (int c = 0; c < cols; ++c) exact += double(wrow[c]) * x[c];
+            worst = std::max(worst, std::fabs(double(fast[r]) - exact));
+            scale = std::max(scale, std::fabs(exact));
+            // the AVX2 build contracts d * isum - dmin * msum into FMAs, the portable one may not: the two can differ in the last bits
+            // of a cancelling difference, so the bar is relative to the row scale
+            if (std::fabs(fast[r] - ref[r]) > 1e-4f * std::max(1.f, std::fabs(ref[r]))) { std::fprintf(stderr, "FAIL type %u row %d: avx2 %g vs scalar %g\n", type, r, fast[r], ref[r]); ++failures; break; }
+        }
+        const double rel = worst / std::max(scale, 1e-9);
+        std::printf("type %u: max |kq - fp32 dot| %.3g of %.3g (%.2f %%)\n", type, worst, scale, 100 * rel);
+        if (rel > 0.02) { std::fprintf(stderr, "FAIL type %u: error %.3f %% over 2 %%\n", type, 100 * rel); ++failures; }
+    }
+    // NVFP4 (Inkling-2's experts): 2304 columns and 1152 (an activation block of 128 at the end); AVX2 == portable bit for bit
+    for (int C : {2304, 1152}) {
+        const int R = 48;
+        const int64_t rb = tqllm::cpu::kq_row_bytes(40, C);
+        std::vector<uint8_t> W(size_t(rb * R));
+        for (auto & b : W) b = uint8_t(rng());
+        for (int64_t blk = 0; blk < int64_t(W.size()) / 36; ++blk)
+            for (int g = 0; g < 4; ++g) W[size_t(blk * 36 + g)] = uint8_t(0x20 + rng() % 0x30);  // scales 2^-3 .. 2^3
+        std::vector<float> x(C), wrow(C), fast(R), ref(R);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        for (auto & v : x) v = nd(rng);
+        tqllm::cpu::Xq xq;
+        tqllm::cpu::quantize_x(x.data(), C, xq);
+        tqllm::cpu::kq_matvec(40, W.data(), C, xq, 0, R, fast.data());
+        tqllm::cpu::kq_matvec_scalar(40, W.data(), C, xq, 0, R, ref.data());
+        if (std::memcmp(fast.data(), ref.data(), size_t(R) * 4)) { std::fprintf(stderr, "FAIL NVFP4 %d cols: avx2 != scalar\n", C); ++failures; }
+        double worst = 0, scale = 0;
+        for (int r = 0; r < R; ++r) {
+            tqllm::dequantize_host(40, W.data() + r * rb, wrow.data(), C);
+            double exact = 0;
+            for (int c = 0; c < C; ++c) exact += double(wrow[c]) * x[c];
+            worst = std::max(worst, std::fabs(double(fast[r]) - exact));
+            scale = std::max(scale, std::fabs(exact));
+        }
+        std::printf("NVFP4 %d cols: max |kq - fp32 dot| %.3g of %.3g (%.2f %%)\n", C, worst, scale, 100 * worst / scale);
+        if (worst > 0.02 * scale) { std::fprintf(stderr, "FAIL NVFP4 %d cols: error over 2 %%\n", C); ++failures; }
+    }
+    {   // Q8_0 experts: signed extrema and an incomplete 256-value activation block.
+        constexpr int cols = 1152, rows = 11;
+        const auto rb = tqllm::cpu::kq_row_bytes(8, cols);
+        std::vector<uint8_t> weights(rb * rows);
+        for (size_t i = 0; i < weights.size(); i += 34) {
+            const uint16_t scale = uint16_t(0x1800 + rng() % 0x1000);
+            std::memcpy(weights.data() + i, &scale, 2);
+            for (int j = 0; j < 32; ++j) weights[i + 2 + j] = uint8_t(rng());
+            weights[i + 2] = 0x80;
+        }
+        std::vector<float> activations(cols), fast(rows), scalar(rows), unpacked(cols);
+        for (float & value : activations) value = std::uniform_real_distribution<float>(-2, 2)(rng);
+        tqllm::cpu::Xq x;
+        tqllm::cpu::quantize_x(activations.data(), cols, x);
+        tqllm::cpu::kq_matvec(8, weights.data(), cols, x, 2, rows, fast.data());
+        tqllm::cpu::kq_matvec_scalar(8, weights.data(), cols, x, 2, rows, scalar.data());
+        if (std::memcmp(fast.data(), scalar.data(), (rows - 2) * sizeof(float))) {
+            std::fprintf(stderr, "FAIL Q8_0 AVX2 != scalar\n");
+            ++failures;
+        }
+        for (int r = 2; r < rows; ++r) {
+            tqllm::dequantize_host(8, weights.data() + r * rb, unpacked.data(), cols);
+            double expected = 0, magnitude = 0;
+            for (int i = 0; i < cols; ++i) {
+                const double term = double(unpacked[i]) * x.d[i / 256] * x.q[i];
+                expected += term;
+                magnitude += std::abs(term);
+            }
+            if (std::abs(fast[r - 2] - expected) > magnitude * 1e-6) {
+                std::fprintf(stderr, "FAIL Q8_0 CPU expert oracle\n");
+                ++failures;
+            }
+        }
+    }
+    {  // speed: one GLM expert gate matrix, 2048 x 4096 Q2_K, single thread
+        const int R = 2048, C = 4096;
+        std::vector<uint8_t> W(size_t(tqllm::cpu::kq_row_bytes(10, C) * R), 0x55);
+        std::vector<float> x(C, 0.5f), y(R);
+        tqllm::cpu::Xq xq;
+        tqllm::cpu::quantize_x(x.data(), C, xq);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20; ++i) tqllm::cpu::kq_matvec(10, W.data(), C, xq, 0, R, y.data());
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / 20;
+        std::printf("Q2_K 2048x4096, one thread: %.2f ms (%.1f GB/s)\n", s * 1e3, double(W.size()) / s / 1e9);
+    }
+    {  // kq_matmul == kq_matvec per token (bit for bit), and its speed on a 35B expert (512 x 2048 Q4_K / 2048 x 512 Q5_K, Q6_K)
+        for (uint32_t type : {12u, 13u, 14u, 40u}) {
+            const std::pair<int, int> shapes[] = {
+                type == 40 ? std::pair{1152, 2304} : std::pair{512, 2048},
+                type == 40 ? std::pair{2304, 1152} : std::pair{2048, 512}
+            };
+            for (const auto & [R, C] : shapes) {
+                const int64_t rb = tqllm::cpu::kq_row_bytes(type, C);
+                std::vector<uint8_t> W(size_t(rb * R));
+                for (auto & b : W) b = uint8_t(rng());
+                const int bb = int(rb / (C / 256));
+                for (int64_t blk = 0; type != 40 && blk < int64_t(W.size()) / bb; ++blk) {
+                    const uint16_t h = uint16_t(0x1400 + rng() % 0x400);
+                    std::memcpy(&W[size_t(blk * bb) + (type == 14 ? 208 : 0)], &h, 2);
+                    if (type != 14) std::memcpy(&W[size_t(blk * bb) + 2], &h, 2);
+                }
+                const int M = 7;  // the 4-, 2- and 1-token passes
+                std::vector<tqllm::cpu::Xq> xs(M);
+                std::vector<std::vector<float>> ym(M, std::vector<float>(R)), yv(M, std::vector<float>(R));
+                std::vector<const tqllm::cpu::Xq *> xp;
+                std::vector<float *> yp;
+                for (int j = 0; j < M; ++j) {
+                    std::vector<float> x(C);
+                    for (auto & v : x) v = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
+                    tqllm::cpu::quantize_x(x.data(), C, xs[size_t(j)]);
+                    xp.push_back(&xs[size_t(j)]); yp.push_back(ym[size_t(j)].data());
+                    tqllm::cpu::kq_matvec(type, W.data(), C, xs[size_t(j)], 0, R, yv[size_t(j)].data());
+                }
+                tqllm::cpu::kq_matmul(type, W.data(), C, xp.data(), M, 0, R, yp.data());
+                for (int j = 0; j < M; ++j)
+                    if (std::memcmp(ym[size_t(j)].data(), yv[size_t(j)].data(), size_t(R) * 4)) {
+                        std::fprintf(stderr, "FAIL type %u %dx%d: kq_matmul token %d != kq_matvec\n", type, R, C, j); ++failures;
+                    }
+                const auto t0 = std::chrono::steady_clock::now();
+                const int reps = 20;
+                for (int i = 0; i < reps; ++i) tqllm::cpu::kq_matmul(type, W.data(), C, xp.data(), M, 0, R, yp.data());
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / reps;
+                std::printf("kq_matmul type %u %dx%d x %d tokens, one thread: %.3f ms, %.1f GMAC/s\n", type, R, C, M, sec * 1e3,
+                            double(R) * C * M / sec / 1e9);
+            }
+        }
+    }
+    if (failures) return 1;
+    std::puts("cpu_kquant: ok");
+    return 0;
+}

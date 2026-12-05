@@ -1,4 +1,6 @@
 #include "tq3_expert_cache.hpp"
+#include "device_cap.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -18,6 +20,9 @@ template<class T> struct Device {
     std::vector<T> get(size_t n) { std::vector<T> x(n); check(cudaMemcpy(x.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return x; }
 };
 static void run() {
+    // the full-device cases fill a 1 GB device (device_cap.h): on the real one the desktop sharing the card frees memory
+    // while it is full, and a bank that should have evicted another fit in it
+    device_cap::limit(size_t(1) << 30);
     const int layers = 4, experts = 5, hidden = 2560, ff = 640, slots = 3;
     const std::array<std::array<uint32_t, 3>, 4> types{{{18, 18, 20}, {21, 21, GGML_GSQ_Q2_0}, {22, 22, 20}, {23, 23, GGML_GSQ_Q2_0}}};
     std::vector<std::array<std::vector<char>, 3>> raw(layers * experts);
@@ -41,6 +46,7 @@ static void run() {
     const size_t budget = 32 * 1024 * 1024;
     MixedExpertCache cache(layers, experts, hidden, ff, slots, budget, source, nullptr);
     MixedExpertCache * selected = &cache;
+    size_t limit = budget;  // the selected cache's budget
     auto compare = [&](int l, const std::vector<int> & ids, bool per = false) {
         auto & current = *selected;
         const auto physical = current.prepare(l, ids); current.wait_misses(); Device<int> di(ids.size()); di.put(physical);
@@ -68,7 +74,7 @@ static void run() {
                 require(equal, "mixed cached grouped projection differs from independent native load");
             }
         }
-        require(current.stats().device_bytes <= budget && current.peak_device_bytes() <= budget, "mixed cache resident or staging budget exceeded");
+        require(current.stats().device_bytes <= limit && current.peak_device_bytes() <= limit, "mixed cache resident or staging budget exceeded");
     };
     for (int l = 0; l < layers; ++l) {
         compare(l, {0, 1, 1, 2}); const auto before = cache.stats(); const int fetches = calls;
@@ -200,7 +206,59 @@ static void run() {
             std::printf("%s PASS\n", what.c_str());
         }
         int integrated = 0; check(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0));
-        if (!integrated) {  // a full device (bank refill after a prefill borrow) must skip prefetches, not fail or leave freed staging
+        if (!integrated) {
+            {   // TQueue rule 2: a guess never takes a cache slot. Old: every prefetch evicted a cached expert for an expert
+                // that 30-38 % of the time was never used.
+                MixedExpertCache current(layers, experts, hidden, ff, slots, budget, source, nullptr);
+                current.set_prepacked([&](int l, int id) { return blocks[l * experts + id]; }, true);
+                current.set_miss_stream(misses); selected = &current;
+                compare(0, {0, 1, 1, 2});
+                const auto before = current.stats();
+                current.prefetch(0, {3, 4}, copies); check(cudaDeviceSynchronize());
+                require(current.resident(0, 0) && current.resident(0, 1) && current.resident(0, 2), "a guess evicted a cached expert");
+                require(current.stats().evictions == before.evictions, "a guess counted an eviction");
+                compare(0, {0, 1, 1, 2}, true);
+                current.set_miss_stream(nullptr);
+                std::puts("TQueue: guesses never evict cached experts PASS");
+            }
+            {   // TQueue rules 1, 4, 5: at most two guess copies fly, a demand for a queued guess is copied once, a parked
+                // expert is picked up without a second trip over the link, and every projection stays byte-exact
+                MixedExpertCache current(layers, experts, hidden, ff, slots, budget, source, nullptr);
+                current.set_prepacked([&](int l, int id) { return blocks[l * experts + id]; }, true);
+                current.set_miss_stream(misses); selected = &current;
+                current.set_guess_link_depth(2);  // these queue / promotion / drop cases need more guesses than the depth
+                compare(0, {0, 1});
+                const uint64_t upto = current.stats().miss_copy_bytes;
+                compare(1, {0, 1});
+                const uint64_t one = (current.stats().miss_copy_bytes - upto) / 2;  // one layer-1 expert
+                compare(2, {0, 1}); compare(3, {0, 1});
+                const auto s0 = current.stats();
+                current.prefetch(1, {2, 3, 4}, copies);
+                const auto s1 = current.stats();
+                require(s1.pf_queued - s0.pf_queued == 3 && s1.pf_started - s0.pf_started == 2, "more than two guess copies on the link");
+                require(s1.pf_copy_bytes - s0.pf_copy_bytes == 2 * one, "guess bytes differ from two experts");
+                compare(1, {4, 2}, true);  // 4 was still queued (demand, one copy); 2 is parked or on its way (pickup)
+                const auto s2 = current.stats();
+                require(s2.pf_promoted - s1.pf_promoted == 1, "a queued guess that became a demand was not promoted");
+                require(s2.miss_copy_bytes - s1.miss_copy_bytes == one, "the promoted guess was not copied exactly once");
+                require(s2.pf_copy_bytes == s1.pf_copy_bytes, "a promoted guess was also copied as a guess");
+                require(s2.pickups - s1.pickups == 1, "the parked expert was not picked up");
+                require(s2.demand_behind_max <= 2, "a demand was issued behind more than two guess copies");
+                check(cudaDeviceSynchronize());
+                compare(1, {3, 3});  // parked for a layer that has run: a dead letter, still collectable
+                const auto s3 = current.stats();
+                require(s3.late_pickups - s2.late_pickups == 1 && s3.transfer_bytes == s2.transfer_bytes, "a late pickup crossed the link again");
+                current.prefetch(2, {2, 3, 4}, copies);
+                compare(2, {0, 1});  // layer 2 runs without them: the queued third guess is dropped before its copy starts
+                const auto s4 = current.stats();
+                require(s4.pf_expired - s3.pf_expired == 1 && s4.pf_started - s3.pf_started == 2, "a guess for a layer that ran was still copied");
+                require(s4.evictions == s3.evictions && s4.miss_copy_bytes == s3.miss_copy_bytes, "guesses changed the cache");
+                for (int l = 0; l < layers; ++l) { current.prefetch((l + 1) % layers, {2, 3, 4}, copies); compare(l, {2, 0, 4, 2}, true); }
+                require(current.stats().demand_behind_max <= 2, "a demand was issued behind more than two guess copies");
+                current.set_miss_stream(nullptr);
+                std::puts("TQueue: two copies on the link / promoted guess copied once / pickup and late pickup off the link / expiry PASS");
+            }
+            // a full device (bank refill after a prefill borrow) must skip prefetches, not fail or leave freed staging
             for (int a = 0; a < layers; ++a) {
                 MixedExpertCache current(layers, experts, hidden, ff, slots, budget, source, nullptr);
                 current.set_prepacked([&](int l, int id) { return blocks[l * experts + id]; }, true);
@@ -317,6 +375,12 @@ static void run() {
         refused = false;
         try { layered.set_layer_slots({3, 3, 3, 3}); } catch (const std::logic_error &) { refused = true; }
         require(refused, "per-layer slots changed after the first bank");
+        layered.release_bank(1);
+        require(layered.plan_slots_at_most(1, 2) == 2, "temporary bank did not use the prefill cap");
+        compare(1, {0, 4});
+        layered.release_bank(1);
+        require(layered.plan_slots(1) == 5, "temporary bank left the decode slot cap reduced");
+        compare(1, {0, 1, 2, 3, 4, 4}, true);
         selected = &cache;
         std::puts("per-layer slots 2/5/3/4: byte-exact projections / own limit / set-once PASS");
     }
@@ -331,7 +395,11 @@ static void run() {
         for (int l = 0; l < layers; ++l) grown.release_bank(l);  // lent to a long prompt, then refilled at the floor
         for (int l = 0; l < layers; ++l) { grown.prepare(l, {l % experts}); grown.wait_misses(); }
         for (int l = 0; l < layers; ++l) require(grown.slots(l) == 1, "regrow setup: banks must start at their floor");
+        const int reads0 = calls;
         const int n = grown.regrow(0);
+        // the held experts are copied on the device, not read and uploaded from the host again (11-16: the regrow after a
+        // 128K prompt re-uploaded every bank over PCIe, ~0.4 s before the second token)
+        require(calls == reads0, ("regrow read " + std::to_string(calls - reads0) + " held experts from the host again").c_str());
         std::string missing;
         for (int l = 0; l < layers; ++l) {
             if (!grown.bank_ready(l)) missing += " layer " + std::to_string(l) + " has no bank;";
@@ -343,16 +411,40 @@ static void run() {
         selected = &cache;
         std::puts("regrow: every floor bank grown to its target in place, experts kept, byte-exact PASS");
     }
+    {   // regrow after a shrink_to_free: a kept K/V grown for a longer prompt (32K then 128K on one sequence) gave slots back
+        // and lowered the targets; the next request with nothing kept regrows every bank to the plan (11-19: the targets
+        // stayed lowered and every later short request ran on 12.0 of 15.8 GB of banks, 3.7 GB free on an RTX 3090)
+        auto same = [&](int, int id) { return source(1, id); };
+        MixedExpertCache s(layers, experts, hidden, ff, slots, 2 * budget, same, nullptr);
+        s.set_layer_tiers(std::vector<int>(size_t(layers), 1), 0);
+        for (int l = 0; l < layers; ++l) { s.prepare(l, {0, 1, 2}); s.wait_misses(); }
+        for (int l = 0; l < layers; ++l) require(s.slots(l) == slots, "shrink setup: banks must start at the plan");
+        const size_t per = s.bank_bytes(0) / size_t(slots);
+        require(s.shrink_to_free(size_t(layers) * per * 2, 1) == layers, "shrink setup: every bank gives slots back");
+        for (int l = 0; l < layers; ++l) require(s.slots(l) < slots, "shrink setup: banks must be below the plan");
+        const int n = s.regrow(0);
+        std::string low;
+        for (int l = 0; l < layers; ++l) if (s.slots(l) != slots) low += " layer " + std::to_string(l) + " at " + std::to_string(s.slots(l)) + ";";
+        require(n == layers && low.empty(), ("regrow after shrink: " + std::to_string(n) + " of " + std::to_string(layers) + " back to the plan;" + low).c_str());
+        selected = &s; limit = 2 * budget; compare(1, {2, 1}, true); selected = &cache; limit = budget;
+        std::puts("regrow after shrink_to_free: every bank back at the plan's target PASS");
+    }
     {   // decode-time growth after a long prompt (10-28: 3.6 GB of VRAM stayed idle in a 128K decode at 133 slots / layer
         // while Strata held ~172): every bank grows into the free memory, keeps its experts, and takes the layer's most routed
         // missing experts into the new slots
         auto same = [&](int, int id) { return source(1, id); };
-        MixedExpertCache g(layers, experts, hidden, ff, 2, budget, same, nullptr);
+        MixedExpertCache g(layers, experts, hidden, ff, 2, 2 * budget, same, nullptr);  // room for a bank and its grown copy
         for (int l = 0; l < layers; ++l) { g.prepare(l, {0, 1}); g.wait_misses(); }
         for (int l = 0; l < layers; ++l) for (int r = 0; r < 3; ++r) { g.prepare(l, {4}); g.wait_misses(); }  // 4 is this prompt's hot expert
         std::vector<std::vector<int>> held(layers);
         for (int l = 0; l < layers; ++l) for (int e = 0; e < experts; ++e) if (g.resident(l, e)) held[size_t(l)].push_back(e);
+        const int reads0 = calls;
         const int n = g.grow_into(0, 4);
+        int added = 0;
+        for (int l = 0; l < layers; ++l) for (int e = 0; e < experts; ++e)
+            if (g.resident(l, e) && std::find(held[size_t(l)].begin(), held[size_t(l)].end(), e) == held[size_t(l)].end()) ++added;
+        require(calls - reads0 == added, ("grow_into read " + std::to_string(calls - reads0) + " experts from the host for " +
+                                          std::to_string(added) + " new ones: held experts must be copied on the device").c_str());
         std::string bad;
         for (int l = 0; l < layers; ++l) {
             if (g.slots(l) != 4) bad += " layer " + std::to_string(l) + " at " + std::to_string(g.slots(l)) + " slots;";
@@ -361,10 +453,27 @@ static void run() {
         }
         require(n == layers && bad.empty(), ("grow_into: " + std::to_string(n) + " of " + std::to_string(layers) + " grown;" + bad).c_str());
         require(g.grow_into(0, 4) == 0, "grow_into at the cap grew again");
-        selected = &g; compare(1, {4, 0}, true); selected = &cache;
+        selected = &g; limit = 2 * budget; compare(1, {4, 0}, true); selected = &cache; limit = budget;
         for (int l = 0; l < layers; ++l) g.release_bank(l);  // the next long prompt borrows them back
         require(g.stats().device_bytes == 0, "grown banks did not release");
         std::puts("grow_into: banks grow into free memory with their experts and the hot ones, byte-exact, released by the next prompt PASS");
+    }
+    {   // victim on a PCIe card: experts hot in an earlier request leave once the new request's set is used (decayed count);
+        // the lifetime count kept them resident for ~90 calls of a 3-expert working set in 3 slots (one miss per call)
+        int dev = 0, coherent = 0; check(cudaGetDevice(&dev));
+        if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) coherent = 0;
+        if (!coherent) {
+            MixedExpertCache v(layers, experts, hidden, ff, slots, budget, source, nullptr);
+            for (int k = 0; k < 1000; ++k) (void) v.prepare(0, {0, 1});
+            const uint64_t before = v.stats().misses;
+            const std::vector<std::vector<int>> work{{2, 3}, {3, 4}, {2, 4}};
+            for (int k = 0; k < 60; ++k) (void) v.prepare(0, work[size_t(k % 3)]);
+            const uint64_t missed = v.stats().misses - before;
+            require(missed <= 25, ("stale hot experts held their slots: " + std::to_string(missed) + " misses in 60 calls").c_str());
+            selected = &v; compare(0, {2, 3, 4, 2}); selected = &cache;
+            for (int e : {2, 3, 4}) require(v.resident(0, e), "the new working set is not resident");
+            std::printf("victim: stale hot experts leave, %llu misses in 60 calls PASS\n", (unsigned long long) missed);
+        }
     }
     std::puts("mixed IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS + IQ4_NL/Q2_0 banks: cold/warm/grouped/duplicates/per-expert/eviction/budget/clear PASS");
 }

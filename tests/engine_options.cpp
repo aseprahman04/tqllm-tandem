@@ -38,12 +38,32 @@ int main() {
     expect(o.dense_cache_mb == 0, "--dense-cache-mb 0 turns the cache off");
     expect(parse({"--prefill-borrow", "auto"}).prefill_borrow == "auto" && parse({"--prefill-borrow", "12"}).prefill_borrow == "12", "--prefill-borrow all|auto|N");
     expect(throws({"--prefill-borrow", "some"}), "bad borrow value rejected");
+    expect(d.ablate.empty() && parse({"--ablate", "dirs.tqab"}).ablate == "dirs.tqab" && throws({"--ablate", ""}) && throws({"--ablate"}),
+           "--ablate FILE (Flash-Next directional ablation; absent: off)");
+    expect(parse({"--kv", "q8"}).kv_format() == "q8/q8" && parse({"-ctk", "q8_0", "-ctv", "q8_0"}).kv_format() == "q8/q8",
+           "--kv q8 and -ctk/-ctv q8_0: the rotated int8 cache on K and V (QSA rows; issue #60)");
+    {   // --split layer over N ranks: --tp-world in any order with --tp-rank (alone: two ranks); --split-at takes a list
+        const auto a = parse({"--tp-world", "3", "--tp-rank", "2"}), b = parse({"--tp-rank", "2", "--tp-world", "3"}), c = parse({"--tp-rank", "1"});
+        expect(a.tp_world == 3 && a.tp_rank == 2 && b.tp_world == 3 && b.tp_rank == 2, "--tp-world before or after --tp-rank");
+        expect(c.tp_world == 2, "--tp-rank alone: two ranks");
+        expect(parse({"--split-at", "20,44"}).split_at == std::vector<uint32_t>({20, 44}) && parse({"--split-at", "40"}).split_at == std::vector<uint32_t>({40}),
+               "--split-at list");
+        expect(parse({}).split_at.empty(), "--split-at default: by free memory");
+        expect(throws({"--tp-world", "1"}) && throws({"--split-at", "20,x"}), "bad --tp-world / --split-at rejected");
+    }
     expect(throws({"--prefill-chunk", "100"}), "--prefill-chunk below 256 rejected");
     expect(throws({"--prefill-sub", "8"}), "--prefill-sub below 16 rejected");
     expect(throws({"--prefill-stage", "0"}), "--prefill-stage below 1 rejected");
     expect(d.exact, "--exact defaults to on");
     expect(parse({"--exact", "on"}).exact && !parse({"--exact", "off"}).exact, "--exact on|off");
     expect(throws({"--exact", "fast"}) && throws({"--mode", "exact"}) && throws({"--allow-inexact"}), "unknown values / old options rejected");
+    expect(d.dense_bits == 8 && parse({"--exact", "off", "--dense-bits", "4"}).dense_bits == 4 &&
+           parse({"--dense-bits", "8"}).dense_bits == 8, "--dense-bits 8|4 (default 8)");
+    expect(throws({"--dense-bits", "6"}) && throws({"--dense-bits", "16"}), "--dense-bits only 8 or 4");
+    expect(d.expert_kernels == -1 && parse({"--expert-kernels", "auto"}).expert_kernels == -1 &&
+           parse({"--expert-kernels", "tensor"}).expert_kernels == 1 && parse({"--expert-kernels", "warp"}).expert_kernels == 0,
+           "--expert-kernels auto|tensor|warp (default auto)");
+    expect(throws({"--expert-kernels", "mma"}) && throws({"--expert-kernels", ""}), "--expert-kernels only auto, tensor or warp");
     // --exact on conflicts: listed and warned; the asked options win (no question, no stop)
     static const char * (*no_env)(const char *) = [](const char *) -> const char * { return nullptr; };
     static const char * (*cpu_miss)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_CPU_MISS") ? nullptr : "4"; };
@@ -53,9 +73,9 @@ int main() {
     expect(tqllm::exact_conflicts(parse({"-ctk", "q8"}), false, false, no_env).size() == 1, "exact + lossy KV");
     expect(tqllm::exact_conflicts(parse({}), true, false, cpu_miss).size() == 1 &&
            tqllm::exact_conflicts(parse({}), false, false, cpu_miss).empty(), "TQFN_* only for Flash-Next");
-    expect(tqllm::exact_conflicts(parse({"--prompt-cache", "on"}), true, false, no_env, 4).size() == 1 &&
-           tqllm::exact_conflicts(parse({"--prompt-cache", "on"}), true, false, no_env, 1).empty() &&
-           tqllm::exact_conflicts(parse({"--prompt-cache", "on", "--exact", "off"}), true, false, no_env, 4).empty(), "Flash-Next prompt cache: a conflict with several slots only");
+    expect(tqllm::exact_conflicts(parse({"--prompt-cache", "on"}), true, false, no_env, 4).empty() &&
+           tqllm::exact_conflicts(parse({"--prompt-cache", "on"}), true, false, no_env, 1).empty(),
+           "Flash-Next prompt cache: no --exact conflict (owner 11-18: a reused turn equals a fresh read up to the reuse point)");
     expect(tqllm::exact_conflicts(parse({}), false, true, no_env).size() == 1, "engine without an exact path");
     expect(!tqllm::tail_prefill_reuse(parse({})), "Metal tail prefill: off under --exact on");
     expect(tqllm::tail_prefill_reuse(parse({"--prompt-cache", "on"})), "Metal tail prefill: --prompt-cache on asks for it");
@@ -67,6 +87,14 @@ int main() {
     expect(d.graph_keep_mb == 384 && parse({"--graph-keep-mb", "128"}).graph_keep_mb == 128 &&
            parse({"--graph-keep-mb", "0"}).graph_keep_mb == 0, "--graph-keep-mb (384 default, 0 = by count only)");
     expect(throws({"--graph-keep-mb", "-1"}), "negative --graph-keep-mb rejected");
+    expect(!d.embed_host && !d.head_host, "--embed-host / --head-host default off (the fit decides)");
+    expect(parse({"--embed-host", "on"}).embed_host && !parse({"--embed-host", "off"}).embed_host, "--embed-host on|off");
+    expect(parse({"--head-host", "on"}).head_host && !parse({"--head-host", "off"}).head_host, "--head-host on|off");
+    expect(throws({"--head-host", "yes"}) && throws({"--embed-host"}), "--head-host / --embed-host need on or off");
+    expect(!d.gdn_state_f16 && parse({"--gdn-state", "f16"}).gdn_state_f16 && !parse({"--gdn-state", "f32"}).gdn_state_f16,
+           "--gdn-state f32|f16 (f32 default)");
+    expect(throws({"--gdn-state", "bf16"}), "--gdn-state needs f32 or f16");
+    expect(!tqllm::exact_conflicts(parse({"--gdn-state", "f16"}), false, false, no_env).empty(), "--gdn-state f16 is not exact");
     expect(throws({"--prefill-reserve-mb", "-5"}), "negative --prefill-reserve-mb rejected");
     expect(throws({"--prefill-chunk"}), "missing value rejected");
     std::printf(fail ? "ENGINE_OPTIONS FAIL\n" : "ENGINE_OPTIONS PASS\n");

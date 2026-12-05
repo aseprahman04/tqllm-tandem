@@ -1,0 +1,37 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// y[row] (+)= W[row] . x for one GGUF-packed matrix (FMT: quant.glsl). One workgroup per row; each invocation takes
+// 16-weight chunks with a stride of the workgroup size, so a 256-weight block is read by 16 neighbouring lanes.
+#include "common.glsl"
+#include "quant.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(push_constant) uniform Push { uint cols, rows, row_words, accumulate; } p;
+shared float red[8];
+#ifndef QUERIES
+#define QUERIES 1
+#endif
+void main() {
+    const uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= p.rows) return;
+    const uint base = row * p.row_words;
+    float acc[QUERIES];
+    for (uint j = 0u; j < QUERIES; ++j) acc[j] = 0.0;
+    float v[16];
+    uint i0, i1;
+    for (uint ci = gl_LocalInvocationID.x; ci < p.cols / 16u; ci += gl_WorkGroupSize.x) {
+        chunk_values(base, ci, v, i0, i1);
+        for (uint j = 0u; j < QUERIES; ++j) {
+            const uint offset = j * p.cols;
+            for (uint k = 0u; k < 8u; ++k) acc[j] = fma(v[k], x[offset + i0 + k], acc[j]);
+            for (uint k = 0u; k < 8u; ++k) acc[j] = fma(v[8u + k], x[offset + i1 + k], acc[j]);
+        }
+    }
+    for (uint j = 0u; j < QUERIES; ++j) {
+        float total;
+        WG_SUM(acc[j], red, total);
+        const uint index = j * p.rows + row;
+        if (gl_LocalInvocationID.x == 0u) y[index] = p.accumulate != 0u ? y[index] + total : total;
+    }
+}

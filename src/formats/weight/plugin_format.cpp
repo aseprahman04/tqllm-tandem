@@ -74,11 +74,17 @@ struct PluginPatch final : WeightFormat {
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * ids, int n, int topk, bool per,
                        cudaStream_t s) const override { base->expert_matvec(m, x, y, rows, ids, n, topk, per, s); }
     int u4h_id() const override { return base->u4h_id(); }
+    int expert_kernel_id() const override { return base->expert_kernel_id(); }
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         if (d.gpu_dequant_f16) call(d.gpu_dequant_f16(m.p, m.aux, m.rows, m.cols, out, s), d, "dequant");
         else base->dequant_h(m, out, s);
     }
     bool dequant_i8(const Mat & m, int8_t * w8, float * rs, cudaStream_t s) const override { return base->dequant_i8(m, w8, rs, s); }
+    bool has_dequant_i8() const override { return base->has_dequant_i8(); }
+    bool dequant_i8_cm(const Mat & m, const float * cm, int8_t * w8, float * rs, cudaStream_t s) const override {
+        return base->dequant_i8_cm(m, cm, w8, rs, s);
+    }
+    bool has_dequant_i8_cm() const override { return base->has_dequant_i8_cm(); }
     size_t row_bytes(int cols) const override { return base->row_bytes(cols); }
     size_t aux_row_bytes(int cols) const override { return base->aux_row_bytes(cols); }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override { return base->gemm(m, x, y, n, s); }

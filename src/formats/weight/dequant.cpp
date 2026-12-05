@@ -407,6 +407,135 @@ void dequantize_host(uint32_t type, const void * src, float * dst, int64_t n) {
             }
             return;
         }
+        case GGML_NVFP4: {  // ggml: per 64, 4 UE4M3 scales (bit 7 unused, 0x7F = 0), 16 values each: byte j = values j, j + 8
+            if (n < 0 || n % 64) break;
+            static const float e2m1[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+            for (int64_t b = 0; b < n / 64; ++b) {
+                const uint8_t * blk = s + b * 36;
+                for (int g = 0; g < 4; ++g) {
+                    const uint8_t e = blk[g] & 0x7F;
+                    const float d = e == 0 || e == 0x7F ? 0.f : e4m3_to_float(e);
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t q = blk[4 + 8 * g + j];
+                        dst[b * 64 + 16 * g + j] = e2m1[q & 15] * d;
+                        dst[b * 64 + 16 * g + j + 8] = e2m1[q >> 4] * d;
+                    }
+                }
+            }
+            return;
+        }
+        case GGML_FP8T:  // per 128: F32 scale, 128 E4M3
+            if (n < 0 || n % 128) break;
+            for (int64_t b = 0; b < n / 128; ++b) {
+                const uint8_t * blk = s + b * 132; float sc; std::memcpy(&sc, blk, 4);
+                for (int i = 0; i < 128; ++i) dst[b * 128 + i] = e4m3_to_float(blk[4 + i]) * sc;
+            }
+            return;
+        case GGML_TQV12: {  // docs/reference/formats.md "TQV-12", in TQ4's rotated basis (the values the TQV kernels decode)
+            if (n < 0 || n % 128) break;
+            static const uint32_t table[4096] = {
+#include "tqv12_codebook.inc"
+            };
+            for (int64_t b = 0; b < n / 128; ++b) {
+                const uint8_t * blk = s + b * 66;
+                uint16_t h; std::memcpy(&h, blk, 2);
+                const float d = half_to_float(h);
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t q[4]; std::memcpy(q, blk + 2 + 16 * j, 16);
+                    const uint64_t lo = uint64_t(q[0]) | (uint64_t(q[1]) << 32);  // index bits 0-63; q[2] = bits 64-95
+                    for (int u = 0; u < 8; ++u) {
+                        const int p = 12 * u;
+                        const uint64_t f = p >= 64 ? uint64_t(q[2]) >> (p - 64) : (lo >> p) | (p > 32 ? uint64_t(q[2]) << (64 - p) : 0);
+                        const uint32_t e4 = table[uint32_t(f) & 0xFFFu];
+                        static const int sb[4] = {15, 31, 7, 23};  // sign of weight 4u + e at bit sb[e] - u
+                        for (int e = 0; e < 4; ++e) {
+                            const float v = float((e4 >> (8 * e)) & 0xFFu) * d;
+                            dst[b * 128 + 32 * j + 4 * u + e] = (q[3] >> (sb[e] - u)) & 1u ? -v : v;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        case GGML_TQT: {  // docs/reference/formats.md "TQT" (tqt-c2-v1), in TQ4's rotated basis (the values the TQT kernels decode)
+            if (n < 0 || n % 128) break;
+            auto h16 = [](uint32_t v) { return half_to_float(uint16_t(v)); };
+            for (int64_t b = 0; b < n / 128; ++b) {
+                const uint8_t * blk = s + b * 66;
+                uint16_t hs; std::memcpy(&hs, blk, 2);
+                const float d = half_to_float(hs);
+                const uint8_t * B = blk + 2;
+                for (int p = 0; p < 64; ++p) {
+                    const uint32_t w = (uint32_t(B[p]) | uint32_t(B[(p + 1) % 64]) << 8 | uint32_t(B[(p + 2) % 64]) << 16) & 0x3FFFFu;
+                    const uint32_t x = (w * 0x9E3779B1u + 0x7F4A7C15u) << 14, y = (x << 16) | (x >> 16);
+                    const uint32_t z = y * 0x2C1B3C6Du + 0x9E3779B9u, z2 = z * 0x297A2D39u + 0x7F4A7C15u;
+                    const uint32_t h1 = (z & 0x8FFF8FFFu) ^ 0x3B603B60u, h2 = (z2 & 0x8FFF8FFFu) ^ 0x3B603B60u;
+                    for (int e = 0; e < 2; ++e) {  // FP16 sum (exact in FP32, one rounding) times the scale (FP32, as the matvec)
+                        const float v = half_to_float(float_to_half(h16(h1 >> (16 * e)) + h16(h2 >> (16 * e))));
+                        dst[b * 128 + 2 * p + e] = v * d;
+                    }
+                }
+            }
+            return;
+        }
+        case GGML_FNT4: case GGML_FNT5: case GGML_FNT6: case GGML_FNT7:
+        case GGML_FNT4X: case GGML_FNT5X: case GGML_FNT6X: case GGML_FNT7X: {
+            // docs/reference/formats.md "FNT" (fnt-c2w16-v1): decoded, scaled (FP32 product), for FNT-kX unmixed across the
+            // group's 5 blocks (fnt.cu mix5: FMA chain in block order) and rotated back to the plain basis with fnt.cu's
+            // butterfly order (stages h = 1, 2, ..., 64, then / sqrt(128) and the TQ4 signs)
+            if (n < 0 || n % 640) break;
+            const int kb = gguf_fnt_kb(type), sb = kb * 8;
+            const bool mix = gguf_fnt_mix(type);
+            static const uint32_t S1[4] = {0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u};
+            static const float H5[25] = {
+                0x1.c9f25cp-2f, 0x1.c9f25cp-2f, 0x1.c9f25cp-2f, 0x1.c9f25cp-2f, 0x1.c9f25cp-2f,
+                0x1.c9f25cp-2f, 0x1.2085f4p-1f, -0x1.953fd8p-4f, -0x1.3fd49cp-1f, -0x1.260518p-2f,
+                0x1.c9f25cp-2f, -0x1.953fd8p-4f, -0x1.260518p-2f, 0x1.2085f4p-1f, -0x1.3fd49cp-1f,
+                0x1.c9f25cp-2f, -0x1.3fd49cp-1f, 0x1.2085f4p-1f, -0x1.260518p-2f, -0x1.953fd8p-4f,
+                0x1.c9f25cp-2f, -0x1.260518p-2f, -0x1.3fd49cp-1f, -0x1.953fd8p-4f, 0x1.2085f4p-1f};
+            auto h16 = [](uint32_t v) { return half_to_float(uint16_t(v)); };
+            for (int64_t g = 0; g < n / 640; ++g) {
+                const uint8_t * blk = s + g * (2 + 5 * sb);
+                uint16_t hs; std::memcpy(&hs, blk, 2);
+                const float d = half_to_float(hs);
+                float v[5][128];
+                for (int b = 0; b < 5; ++b) {
+                    const uint8_t * B = blk + 2 + b * sb;
+                    uint8_t E[64];  // the stream + its first 4 bytes again (the windows wrap inside the block)
+                    std::memcpy(E, B, sb); std::memcpy(E + sb, B, 4);
+                    for (int p = 0; p < 64; ++p) {
+                        const int o = p * kb;  // window = bits o .. o + 15 (little-endian bit order)
+                        const uint32_t w = ((uint32_t(E[o >> 3]) | uint32_t(E[(o >> 3) + 1]) << 8 | uint32_t(E[(o >> 3) + 2]) << 16) >> (o & 7)) & 0xFFFFu;
+                        const uint32_t y = (w * 0x9E3779B1u + 0x7F4A7C15u) & 0xFFFFu;
+                        const uint32_t z = y * 0x2C1B3C6Du + 0x9E3779B9u, z2 = z * 0x297A2D39u + 0x7F4A7C15u;
+                        const uint32_t h1 = (z & 0x8FFF8FFFu) ^ 0x3B603B60u, h2 = (z2 & 0x8FFF8FFFu) ^ 0x3B603B60u;
+                        for (int e = 0; e < 2; ++e)
+                            v[b][2 * p + e] = half_to_float(float_to_half(h16(h1 >> (16 * e)) + h16(h2 >> (16 * e)))) * d;
+                    }
+                }
+                if (mix)
+                    for (int i = 0; i < 128; ++i) {
+                        float o[5];
+                        for (int b = 0; b < 5; ++b) {
+                            float a = H5[b * 5] * v[0][i];
+                            for (int c = 1; c < 5; ++c) a = std::fma(H5[b * 5 + c], v[c][i], a);
+                            o[b] = a;
+                        }
+                        for (int b = 0; b < 5; ++b) v[b][i] = o[b];
+                    }
+                for (int b = 0; b < 5; ++b) {
+                    float * u = v[b];
+                    for (int h = 1; h < 128; h *= 2)
+                        for (int i = 0; i < 128; ++i)
+                            if (!(i & h)) { const float a = u[i], c = u[i + h]; u[i] = a + c; u[i + h] = a - c; }
+                    for (int i = 0; i < 128; ++i) {
+                        const float q = u[i] * 0.08838834764831845f;
+                        dst[g * 640 + b * 128 + i] = (S1[i / 32] >> (i % 32)) & 1u ? -q : q;
+                    }
+                }
+            }
+            return;
+        }
         case GGML_GSQ_Q2_0:
             if (n < 0 || n % 64) break;
             for (int64_t b = 0; b < n / 64; ++b) {

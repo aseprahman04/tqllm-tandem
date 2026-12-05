@@ -1,7 +1,7 @@
 // qwen35 engine: loading and allocation. The class is declared in qwen35_engine.hpp.
-// Modified in the multi-GPU fork: per-layer device placement, a KV pool per GPU, portable host embeddings for the
-// layer split (TQLLM_SPLIT; see qwen35_split.cpp).
 #include "qwen35_engine.hpp"
+#include "qwen35_lora_map.hpp"
+#include "cuda_compat.hpp"
 #include <cstdio>
 #include <cstring>
 
@@ -87,14 +87,12 @@ void Qwen35Engine::load_gguf(const GgufFile & f) {
             embed = {put(b.data(), b.size()), GGML_BF16, int(cfg.vocab), H};
         }
     }
-    use_dev(1);  // layer split: the output norm and head live on the last device
     out_norm = g_f32(f, "output_norm.weight", H);
     if (cfg.tied) lm_head = embed;  // tied embeddings (Qwen3.5 4B and smaller): no output.weight in the file
     else {
         const auto ht = gt(f, "output.weight").type;  // Q6_K / Q5_K heads stay raw (read through the int8 copy)
         lm_head = g_mat(f, "output.weight", int(cfg.vocab), H, ht != GGML_Q6_K && ht != GGML_Q5_K);
     }
-    use_dev(0);
     if (cfg.tied && embed.type == GGML_TQ3_4S) throw std::runtime_error("tied TQ3_4S LM head not supported yet");
     // routed + shared experts of one MoE block (the trunk's layers and the MTP block): router, VRAM / host / split
     // expert matrices, the shared expert fused into the routed launches where its type and shape allow
@@ -143,7 +141,6 @@ void Qwen35Engine::load_gguf(const GgufFile & f) {
     const auto mp = "blk." + std::to_string(cfg.layers) + ".";
     // the MTP head loads only for --mtp (tqllm::drafters: one drafter per run, never beside DFlash2)
     if (f.tensors.count(mp + "nextn.eh_proj.weight") && tqllm::drafters(opt).mtp) {
-        use_dev(1);  // layer split: the MTP block runs beside the head, on the last device
         mtp.present = true;
         mtp.eh_proj = g_mat(f, mp + "nextn.eh_proj.weight", H, 2 * H);
         mtp.enorm = g_f32(f, mp + "nextn.enorm.weight", H);
@@ -185,31 +182,14 @@ void Qwen35Engine::load_gguf(const GgufFile & f) {
             // for the KV cache and captured graphs when it can)
             mtp_draft_q6k_host = std::move(sub);
         }
-        use_dev(0);
     }
     layer.resize(cfg.layers);
     const auto cold_of = cfg.moe ? moe_placement(f) : std::vector<std::vector<char>>();
-    if (tp) {  // tensor parallel (fork addition): every layer on both GPUs, rank r's shard on device r
-        for (int r = 0; r < 2; ++r) {
-            use_dev(r);
-            layer.resize(cfg.layers);
-            for (uint32_t l = 0; l < cfg.layers; ++l) {
-                const auto p = "blk." + std::to_string(l) + ".";
-                auto & L = layer[l];
-                L = {};
-                L.in_norm = g_f32(f, p + "attn_norm.weight", H);
-                L.post_norm = g_f32(f, p + (cfg.gated_attention ? "post_attention_norm.weight" : "ffn_norm.weight"), H);
-                load_layer_tp(f, L, l, r);
-            }
-        }
-        // per-GPU shapes from here on (both GPUs are alike); hidden, head_dim, lin_dk / lin_dv and vocab stay whole
-        cfg.heads /= 2, cfg.kvheads /= 2, cfg.ffn /= 2, cfg.lin_kheads /= 2, cfg.lin_vheads /= 2;
-    }
-    for (uint32_t l = 0; l < cfg.layers && !tp; ++l) {
-        use_dev(dev_of(l));  // layer split: each layer's weights on its own device
+    for (uint32_t l = 0; l < cfg.layers; ++l) {
         const auto p = "blk." + std::to_string(l) + ".";
         auto & L = layer[l];
         L = {};
+        if (!lr_.owns(l)) continue;  // --split layer: another rank's layer
         L.in_norm = g_f32(f, p + "attn_norm.weight", H);
         L.post_norm = g_f32(f, p + (cfg.gated_attention ? "post_attention_norm.weight" : "ffn_norm.weight"), H);
         if (cfg.moe) {
@@ -258,25 +238,202 @@ void Qwen35Engine::load_gguf(const GgufFile & f) {
             L.gnorm_w = g_f32(f, p + "ssm_norm.weight", cfg.lin_dv);
         }
     }
-    use_dev(1);  // layer split: buffers, head and drafter are set up on the last device
+    qsa_load(f);
+}
+
+// Runtime LoRA adapters (--lora): A in each matrix's input basis (a rotated format reads x rotated per block, so A x =
+// (A R^T)(R x): the rows of A take the same rotation as an activation), B with alpha / rank folded in
+void Qwen35Engine::load_lora() {
+    if (opt.lora.empty()) return;
+    if (!fmt_target) throw std::invalid_argument("--lora needs a quantized GGUF model (the verify path)");
+    if (cfg.moe || tp_) throw std::invalid_argument("--lora: dense single-GPU Qwen3.5 / 3.8 models only so far");
+    lora_n = int(opt.lora.size());
+    auto upload = [&](const void * h, size_t bytes) {
+        Buf d(bytes);
+        ck(cudaMemcpy(d.p, h, bytes, cudaMemcpyHostToDevice));
+        return d;
+    };
+    for (int i = 0; i < lora_n; ++i) {
+        const std::string & path = opt.lora[size_t(i)];
+        const LoraFile lf = lora_read(path);
+        int rlo = 1 << 30, rhi = 0, rotated = 0;
+        for (const auto & [name, t] : lf.tensors) {
+            int l = -1;
+            char kind[64] = {};
+            if (std::sscanf(name.c_str(), "blk.%d.%63[^.].weight", &l, kind) != 2 || l < 0 || l >= int(cfg.layers) ||
+                name != "blk." + std::to_string(l) + "." + kind + ".weight")
+                throw std::invalid_argument("--lora " + path + ": " + name + " is not a layer matrix of this model");
+            Layer & L = layer[size_t(l)];
+            const std::string k = kind;
+            // the matrix the adapted part lives in, and its rows there (the load stacks ffn_gate + ffn_up into w_gu and
+            // attn_q + attn_k + attn_v into w_mix, in that order, when the formats allow)
+            const LoraTarget tg = lora_target(k, cfg.full[size_t(l)], cfg.gated_attention, int(cfg.heads), int(cfg.kvheads),
+                                              int(cfg.head_dim), int(cfg.ffn), L.w_gu.p != nullptr, cfg.full[size_t(l)] && L.w_mix.p != nullptr);
+            Mat * m = nullptr;
+            switch (tg.which) {
+                case LoraTarget::AttnOutput: m = &L.wo; break;
+                case LoraTarget::SsmOut: m = &L.w_out; break;
+                case LoraTarget::FfnDown: m = &L.w_down; break;
+                case LoraTarget::FfnGate: m = tg.fused ? &L.w_gu : &L.w_gate; break;
+                case LoraTarget::FfnUp: m = tg.fused ? &L.w_gu : &L.w_up; break;
+                case LoraTarget::AttnQ: m = tg.fused ? &L.w_mix : &L.wq; break;
+                case LoraTarget::AttnK: m = tg.fused ? &L.w_mix : &L.wk; break;
+                case LoraTarget::AttnV: m = tg.fused ? &L.w_mix : &L.wv; break;
+                case LoraTarget::None: break;
+            }
+            const int row0 = tg.row0;
+            int rows = tg.rows;
+            if (!m)
+                throw std::invalid_argument("--lora " + path + ": " + name +
+                                            ": adapters on attn_q / attn_k / attn_v / attn_output, ffn_gate / ffn_up / ffn_down and "
+                                            "ssm_out are supported so far (not the linear-attention input projections)");
+            if (!m->p) throw std::invalid_argument("--lora " + path + ": the model has no " + name);
+            if (!rows) rows = m->rows;
+            if (t.rows != rows || t.cols != m->cols)
+                throw std::invalid_argument("--lora " + path + ": " + name + " is " + std::to_string(t.rows) + " x " +
+                                            std::to_string(t.cols) + ", the model's " + std::to_string(rows) + " x " +
+                                            std::to_string(m->cols));
+            if (t.rank > tqllm_cuda::kLoraMaxRank || t.cols % 2)
+                throw std::invalid_argument("--lora " + path + ": " + name + ": rank above " +
+                                            std::to_string(tqllm_cuda::kLoraMaxRank) + " or odd column count");
+            const Basis bs = m->fmt ? m->fmt->basis() : Basis::Plain;
+            std::vector<float> a = t.a, b = t.b;
+            const float f = lora_factor(lf.alpha, t.rank);
+            for (float & v : b) v *= f;
+            if (bs != Basis::Plain) {  // the engine's own input rotation on the rows of A (BF16 in, FP16 out), power-of-2 scaled
+                float mx = 0.f;
+                for (float v : a) mx = std::max(mx, std::fabs(v));
+                if (mx > 0.f) {
+                    int e = 0;
+                    std::frexp(mx, &e);
+                    const float up = std::ldexp(1.f, 8 - e), down = 1.f / up;  // max |a| x up in [128, 256)
+                    std::vector<bf16> hb(a.size());
+                    for (size_t j = 0; j < a.size(); ++j) hb[j] = __float2bfloat16(a[j] * up);
+                    Buf db = upload(hb.data(), hb.size() * 2), dh(a.size() * 2);
+                    prep_input(bs, db.as<bf16>(), dh.as<__half>(), t.cols, t.rank);
+                    std::vector<__half> hh(a.size());
+                    ck(cudaMemcpyAsync(hh.data(), dh.p, hh.size() * 2, cudaMemcpyDeviceToHost, stream));
+                    sync_ck();
+                    for (size_t j = 0; j < a.size(); ++j) a[j] = __half2float(hh[j]) * down;
+                }
+                ++rotated;
+            }
+            LoraPiece p;
+            p.adapter = i;
+            p.rank = t.rank;
+            p.row0 = row0;
+            p.rows = rows;
+            p.a = upload(a.data(), a.size() * 4);
+            p.b = upload(b.data(), b.size() * 4);
+            {   // FP16 A / BF16 B for the prompt-chunk GEMMs (lora_apply_gemm)
+                std::vector<__half> ah(a.size()); std::vector<bf16> bh(b.size());
+                for (size_t j = 0; j < a.size(); ++j) ah[j] = __float2half(a[j]);
+                for (size_t j = 0; j < b.size(); ++j) bh[j] = __float2bfloat16(b[j]);
+                p.a16 = upload(ah.data(), ah.size() * 2); p.b16 = upload(bh.data(), bh.size() * 2);
+            }
+            lora_of[m].push_back(std::move(p));
+            rlo = std::min(rlo, t.rank), rhi = std::max(rhi, t.rank);
+            lora_cmax = std::max(lora_cmax, t.cols);
+        }
+        lora_rmax = std::max(lora_rmax, rhi);
+        std::fprintf(stderr, "tqllm: LoRA %d: %s, %zu matrices (%d in a rotated basis), rank %d%s%s, alpha %g, scale %g%s\n", i,
+                     path.c_str(), lf.tensors.size(), rotated, rlo, rlo == rhi ? "" : "..", rlo == rhi ? "" : std::to_string(rhi).c_str(),
+                     double(lf.alpha), double(opt.lora_init(size_t(i))), opt.lora_init_without_apply ? " (until a request sets it)" : "");
+    }
+    std::vector<float> init(static_cast<size_t>(lora_n));
+    for (int i = 0; i < lora_n; ++i) init[size_t(i)] = opt.lora_init(size_t(i));
+    lora_slot.assign(size_t(nslots), init);
+    std::vector<float> all;
+    for (int s = 0; s < nslots; ++s) all.insert(all.end(), init.begin(), init.end());
+    d_lscale = upload(all.data(), all.size() * 4);
+}
+
+// QSA indexers (tools/qsa_indexer_gguf.py + gguf_add.py): all full-attention layers or none
+void Qwen35Engine::qsa_load(const GgufFile & f) {
+    using namespace tqllm_cuda;
+    const int H = int(cfg.hidden);
+    if (!cfg.gated_attention || cfg.moe || H % 256) return;
+    for (uint32_t l = 0; l < cfg.layers; ++l) {
+        if (!cfg.full[l]) continue;
+        const auto p = "blk." + std::to_string(l) + ".";
+        if (!f.tensors.count(p + "qsa_q.weight")) {
+            qsa.layer.clear();
+            return;
+        }
+        std::vector<char> w;
+        for (const auto & [name, rows] : {std::pair<const char *, int>{"qsa_q.weight", kQsa27Heads * kQsa27Dim}, {"qsa_k.weight", kQsa27Dim}}) {
+            const auto & t = gt(f, p + name);
+            if (t.type != GGML_F16 || t.ne.size() != 2 || t.ne[0] != uint64_t(H) || t.ne[1] != uint64_t(rows))
+                throw std::runtime_error(p + name + ": expected F16 [" + std::to_string(rows) + ", " + std::to_string(H) + "]");
+            const auto raw = f.read(t);
+            w.insert(w.end(), raw.begin(), raw.end());
+        }
+        QsaLayer q;
+        q.w = static_cast<const __half *>(put(w.data(), w.size()));
+        q.q_norm = g_f32(f, p + "qsa_q_norm.weight", kQsa27Dim);
+        q.k_norm = g_f32(f, p + "qsa_k_norm.weight", kQsa27Dim);
+        q.block_norm = g_f32(f, p + "qsa_k_block_norm.weight", kQsa27Dim);
+        qsa.layer.push_back(std::move(q));
+    }
+    qsa.file_from = int(f.num("qwen35.qsa.sparse_from", 0));
+}
+
+void Qwen35Engine::qsa_setup() {
+    using namespace tqllm_cuda;
+    if (const char * note = qsa_missing_note(opt.qsa_from, !qsa.layer.empty())) std::fprintf(stderr, "tqllm: WARN: %s\n", note);
+    if (qsa.layer.empty()) return;
+    qsa.from = qsa_cuda_from(opt.qsa_from);
+    const char * why = nullptr;
+    ensure_mq_split();
+    if (opt.qsa_from < 0) why = "QSA is opt-in on CUDA (--qsa-from N, e.g. 49152)";
+    else if (qsa.from == 0) why = "--qsa-from off";
+    else if (nslots != 1) why = "more than one slot";
+    else if (tp_) why = "--split layer";
+    else if (!kvf->qsa_ok() || !(kvf->qsa_one_part() || chain2) || cfg.head_dim != 256 || cfg.heads / cfg.kvheads > 8)
+        why = "this KV format has no QSA rows";
+    else if (kv_staged && !kvf->qsa_host_ok()) why = "this KV format cannot read its staged host KV tail in place";
+    else if (opt.kv_compact > 0) why = "--kv-compact";
+    else if (int64_t(context_) <= qsa.from + 64) why = nullptr;  // no row can reach `from`: nothing to say
+    if (why || int64_t(context_) <= qsa.from + 64) {
+        if (why) std::fprintf(stderr, "tqllm: QSA indexers in the file, attention stays dense: %s\n", why);
+        return;
+    }
+    qsa.max_blocks = int(context_ / kQsa27Block);
+    const size_t H = cfg.hidden;
+    for (auto & q : qsa.layer) {
+        q.tok = std::make_unique<HostBuf>(size_t(context_) * kQsa27Dim * 2);
+        q.blocks = Buf(size_t(qsa.max_blocks) * kQsa27Dim * 4);
+    }
+    qsa.xu = Buf(size_t(std::max(NBUF, NVER)) * H * 2);
+    qsa.proj = Buf(std::max(size_t(NBUF) * kQsa27Dim, size_t(NVER) * kQsa27Rows) * 4);
+    qsa.q = Buf(size_t(NVER) * kQsa27Heads * kQsa27Dim * 4);
+    qsa.bits = Buf(size_t(NVER) * qsa.max_blocks * 4);
+    qsa.sel = Buf(size_t(NVER) * kQsa27Pick * 4);
+    qsa.mass = Buf(size_t(cfg.heads) * 3 * 4);
+    if (kv_staged) {
+        qsa.tail_off = Buf(2 * sizeof(int64_t)), ck(cudaMemset(qsa.tail_off.p, 0, 2 * sizeof(int64_t)));
+        qsa.mark = Buf((size_t(qsa.max_blocks) + 1) * sizeof(int));
+        ck(cudaMemset(qsa.mark.p, 0xff, size_t(qsa.max_blocks) * sizeof(int)));
+        ck(cudaMemset(static_cast<int *>(qsa.mark.p) + qsa.max_blocks, 0, sizeof(int)));
+    }
+    qsa.mass_left = kvf->compressed() ? 0 : tqllm::debug_int("qsa_mass");  // the report reads BF16 keys
+    qsa.on = true;
+    if (opt.exact)
+        std::fprintf(stderr, "tqllm: WARN: --exact on with a QSA file: rows past %d keys attend sparsely, so the text differs from dense "
+                     "attention (spec output still equals plain decoding); --qsa-from off keeps attention dense\n", qsa.from);
+    std::fprintf(stderr, "tqllm: QSA: verify rows past %d keys attend to their top %d key blocks + the recent keys "
+                 "(%.2f GB of block keys on the device, %.2f GB of token keys in host memory)\n", qsa.from, kQsa27Pick,
+                 double(qsa.layer.size()) * qsa.max_blocks * kQsa27Dim * 4 / 1e9, double(qsa.layer.size()) * context_ * kQsa27Dim * 2 / 1e9);
 }
 
 void Qwen35Engine::alloc_seq_state() {
     const size_t lk = size_t(cfg.lin_kheads) * cfg.lin_dk, lv = size_t(cfg.lin_vheads) * cfg.lin_dv;
     const KvStorePolicy * kvs = kv_store_policy(opt.kv_store);
-    // layer split: device 0's attention layers keep their KV in a pool of their own on device 0
-    const int attn0 = split_at ? int(std::count(cfg.full.begin(), cfg.full.begin() + split_at, true)) : 0;
     if (!kv_pool) {  // first slot: one pool for every slot
         if (std::string(kvs->name()) != "flat")
             throw std::runtime_error(std::string("--kv-store ") + kvs->name() + ": the attention kernels read flat KV only so far");
-        const int attn_layers = int(std::count(cfg.full.begin(), cfg.full.end(), true)) - attn0;
-        if (split_at) {  // all KV on the GPUs (split_setup refuses --kv-host): whole pages, nothing staged
-            use_dev(0);
-            kv_mem0 = make_cuda_kv_memory(stream);
-            const KvGeometry g0{attn0, size_t(kv_row_bytes(true)), size_t(kv_row_bytes(false)), kvs->page(context_), -1, false};
-            kv_pool0 = std::make_unique<KvPool>(*kv_mem0, g0, nslots, 0);
-            use_dev(1);
-        }
+        int attn_layers = 0;  // --split layer: only this rank's attention layers get pool pages
+        for (uint32_t l = lr_.lo; l < lr_.hi; ++l) attn_layers += cfg.full[l] ? 1 : 0;
         kv_mem = make_cuda_kv_memory(stream);
         const int64_t host = std::min<int64_t>(std::max(0L, opt.kv_host), context_);
         // staged: the newest positions stay in a device window (>= 2048: a prefill chunk plus a verify block always
@@ -290,6 +447,8 @@ void Qwen35Engine::alloc_seq_state() {
         if (kv_staged) {
             d_stage_bytes = Buf(2 * sizeof(int64_t));
             ck(cudaMemsetAsync(d_stage_bytes.p, 0, 2 * sizeof(int64_t), stream));
+            stage_dummy_dev = Buf(16);
+            if (!stage_dummy_host) ck(cudaHostAlloc(&stage_dummy_host, 16, cudaHostAllocDefault));
             ck(cudaStreamCreateWithFlags(&kv_side, cudaStreamNonBlocking));
             ck(cudaEventCreateWithFlags(&kv_fork, cudaEventDisableTiming));
             for (auto * e : {&kv_ready[0], &kv_ready[1], &kv_done[0], &kv_done[1]})
@@ -346,35 +505,22 @@ void Qwen35Engine::alloc_seq_state() {
     }
     kv_seq = kvs->make(*kv_pool, context_);
     if (!kv_seq->reserve(context_)) throw std::runtime_error("out of memory");
-    if (split_at) {
-        use_dev(0);
-        kv_seq0 = kvs->make(*kv_pool0, context_);
-        if (!kv_seq0->reserve(context_)) throw std::runtime_error("out of memory (GPU 0 KV)");
-    }
-    lin_dev.clear();
+    // indexed by every attention / recurrent layer; another rank's layers (--split layer) get empty entries
     for (uint32_t l = 0, a = 0; l < cfg.layers; ++l) {
+        const bool own = lr_.owns(l);
         if (cfg.full[l]) {
-            // layer split: device 0's attention layers index its own store from 0
-            const bool d0 = split_at && int(l) < split_at;
-            const KvStore & s = d0 ? *kv_seq0 : *kv_seq;
-            const int ia = d0 ? int(a) : int(a) - attn0;
-            key_cache.push_back({s.base(ia, true)});
-            value_cache.push_back({s.base(ia, false)});
-            ++a;
+            key_cache.push_back({own ? kv_seq->base(int(a), true) : nullptr});
+            value_cache.push_back({own ? kv_seq->base(int(a), false) : nullptr});
+            a += own ? 1 : 0;
         } else {
-            use_dev(dev_of(l));  // layer split: the recurrent state on the layer's device
-            lin_dev.push_back(dev_of(l));
-            for (int sl = 0; sl < NSLOT; ++sl) {
-                conv_state.emplace_back(size_t(cfg.conv_k - 1) * (2 * lk + lv) * 2);
-                rec_state.emplace_back(size_t(cfg.lin_vheads) * cfg.lin_dk * cfg.lin_dv * 4);
-            }
+            for (int sl = 0; sl < NSLOT; ++sl) conv_state.emplace_back(own ? size_t(cfg.conv_k - 1) * (2 * lk + lv) * 2 : 0);
+            rec_state.emplace_back(own ? rec_bytes() : 0);  // one buffer, updated in place (see gdn_whole)
         }
     }
-    use_dev(1);
 }
 
 void Qwen35Engine::allocate() {
-    const size_t H = cfg.hidden, F = size_t(cfg.ffn) * (tp ? 2 : 1), hd = cfg.head_dim;  // fork: whole FFN width (drafter)
+    const size_t H = cfg.hidden, F = cfg.ffn, hd = cfg.head_dim;
     const size_t lk = size_t(cfg.lin_kheads) * cfg.lin_dk, lv = size_t(cfg.lin_vheads) * cfg.lin_dv;
     const size_t widest = std::max({H, F, lv, size_t(cfg.heads) * hd, 2 * H, 8 * H});  // 8H: DFlash fc input
     {
@@ -391,13 +537,11 @@ void Qwen35Engine::allocate() {
         const int attn_layers = int(std::count(cfg.full.begin(), cfg.full.end(), true));
         const int64_t dev_pos = int64_t(context_) - std::min<int64_t>(std::max(0L, opt.kv_host), context_);
         const size_t kv_dev = size_t(attn_layers) * size_t(dev_pos) * size_t(kv_row_bytes(true) + kv_row_bytes(false));
-        NPF = NBUF = prefill_chunk(int64_t(context_), tot, fr, kv_dev);  // GB10 prefill 8K: 650 -> 1135 tok/s
+        NPF = NBUF = split_min(prefill_chunk(int64_t(context_), tot, fr, kv_dev));  // GB10 prefill 8K: 650 -> 1135 tok/s
         prefill_room = fr > kv_dev ? fr - kv_dev : 0;
     }
-    // tensor parallel (fork addition): each GPU holds half the weights, room for 2048-token chunks at any context
-    // (TQ_L at 262,144 tokens: 512-token chunks prefill ~15 % slower)
-    if (tp) NPF = NBUF = std::max(NPF, 2048);
     if (opt.ubatch) NPF = NBUF = std::max(NVER, opt.ubatch);
+    std::fprintf(stderr, "tqllm: prefill chunk %d tokens (%.2f GB free after the KV cache)\n", NPF, prefill_room / 1073741824.0);
     // A trained draft block can be wider than the requested prefill micro-batch or verify capacity.
     if (!opt.draft_model.empty()) NBUF = std::max(NBUF, 16 * nslots);
     x = Buf(H * 2);
@@ -442,6 +586,7 @@ void Qwen35Engine::allocate() {
     v_core = Buf(NBUF * lv * 2);
     v_act = Buf(NBUF * F * 2);
     v_xh = Buf(NBUF * widest * 2);
+    xh_cols = widest;
     if (cfg.moe) {
         const size_t K = cfg.expert_used, FE = cfg.expert_ff;
         moe_logits = Buf(NBUF * (cfg.expert_count + 1) * 4);
@@ -466,6 +611,14 @@ void Qwen35Engine::allocate() {
         moe_act = Buf(NBUF * (K + 1) * FE * 2);
         moe_out = Buf(NBUF * (K + 1) * H * 2);
         moe_shared = Buf(NBUF * H * 2);
+        {  // verify-block dedup maps (ffn_block): routed slot ids are the expert ids, the shared expert one past them
+            std::vector<int> iota(cfg.expert_count + 2);
+            for (size_t i = 0; i < iota.size(); ++i) iota[i] = int(i);
+            moe_iota = Buf(iota.size() * sizeof(int));
+            ck(cudaMemcpy(moe_iota.p, iota.data(), iota.size() * sizeof(int), cudaMemcpyHostToDevice));
+            moe_dgu = Buf(size_t(kMoeDedupMax) * tqllm_cuda::kDedupStride * sizeof(int));
+            moe_ddn = Buf(size_t(kMoeDedupMax) * tqllm_cuda::kDedupStride * sizeof(int));
+        }
     }
     v_xf = Buf(NBUF * H * 4);
     v_px = Buf(NBUF * ((H + 255) / 256) * 4);
@@ -477,8 +630,7 @@ void Qwen35Engine::allocate() {
     s_id = Buf(size_t(NB) * 16 * 4);
     s_lg = Buf(size_t(NB) * 16 * 4);
     s_scr = Buf(size_t(NB) * 64 * 16 * 8);
-    h_sid.resize(size_t(NB) * 16);
-    h_slg.resize(size_t(NB) * 16);
+    hs.init(lm_head.rows, int(cfg.hidden), NB, head_fp(), head4s.p, stream);
     v_amax = Buf(size_t(NB) * 128 * 8);
     v_mix_rows = mix_rows;
     const bool bf16_ba = std::any_of(layer.begin(), layer.end(), [](const Layer & L) { return L.w_ba.p; });
@@ -493,26 +645,25 @@ void Qwen35Engine::allocate() {
     v_qkvc = Buf(NBUF * (2 * lk + lv) * 2);
     part_floats = std::max({!kvf->needs_context_scratch() ? size_t(0) : size_t(NVER) * tqllm_cuda::attention_partial_floats(int(cfg.heads), int(context_), int(hd)),
                             size_t(tqllm_cuda::attention_mq_partial_floats(int(cfg.heads), NVER, kv_cmp ? 257 : 256)),
-                            size_t(tqllm_cuda::attention_mq_partial_floats(int(cfg.heads), NBUF, kv_cmp ? 2 : 1))});  // + stand-in slot
+                            size_t(tqllm_cuda::attention_mq_partial_floats(int(cfg.heads), NBUF, kv_cmp ? 2 : 1)),  // + stand-in slot
+                            kvf->prefill_partial_floats(NBUF, int(cfg.heads), int(cfg.kvheads))});
     if (!cfg.gated_attention) {
         if (std::string(kvf->name()) != "bf16") throw std::invalid_argument("Qwen3 currently requires --kv bf16");
         part_floats = std::max(part_floats, size_t(tqllm_cuda::attention_gen_partial_floats(int(cfg.heads), int(context_), NBUF)));
     }
     v_part = Buf(part_floats * 4);
     for (uint32_t l = 0; l < cfg.layers; ++l)
-        if (!cfg.full[l]) {
-            use_dev(dev_of(l));  // layer split: a layer's verify stash on its device
-            for (auto & st : v_stash2) st.emplace_back(size_t(NB) * mix_rows * 2);
-        }
-    use_dev(1);
+        if (!cfg.full[l])
+            for (auto & st : v_stash2) st.emplace_back(lr_.owns(l) ? size_t(NB) * mix_rows * 2 : 0);
     v_hid = Buf(NBUF * H * 2);
-    v_cat = Buf(size_t(mtp.present ? NBUF : NVER) * 2 * H * 2);  // fork: --mtp reads a prompt chunk in one pass
+    v_cat = Buf(NVER * 2 * H * 2);
     mtp_h = Buf(H * 2);
     if (mtp.present) {
         mtp_kc = Buf(kvf->key_bytes(context_, int(cfg.kvheads), int(hd)));
         mtp_vc = Buf(kvf->value_bytes(context_, int(cfg.kvheads), int(hd)));
     }
     v_tokens = Buf(NBUF * 4);
+    if (tp_) d_ctl = Buf(size_t(qwen35::split_msg_ints(NVER)) * 4);
     d_tpar = Buf(size_t(NB) * 4);
     d_tdep = Buf(size_t(NB) * 4);
     d_tcols = Buf(size_t(NB) * 4);
@@ -534,6 +685,7 @@ void Qwen35Engine::allocate() {
     if (opt.native_mtp && nslots != 1)  // refused at start-up, not per request
         throw std::runtime_error("--mtp drafts for one slot only for now: use --np 1 (or -md for --np > 1)");
     chain2 = cfg.gated_attention && kvf->tree_ok() && kv_row_bytes(true) % 16 == 0 && kv_row_bytes(false) % 16 == 0 && !tqllm::debug_on("attn_one_part");
+    qsa_setup();
     // tree verify: with a DFlash drafter when the KV format has tree attention (--no-tree: chain)
     if (cfg.gated_attention && opt.tree && !opt.draft_model.empty() && kvf->tree_ok()) {
         if (kv_row_bytes(true) % 16 || kv_row_bytes(false) % 16)
@@ -543,7 +695,7 @@ void Qwen35Engine::allocate() {
             int dev = 0, major = 0;
             cudaGetDevice(&dev);
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-            defer = major >= 10;  // tensor parallel (fork addition): each GPU replays its own heads' path in its verify
+            defer = major >= 10;
         }
     }
     v_pos = Buf(2 * size_t(nslots) * sizeof(int));
@@ -561,7 +713,8 @@ void Qwen35Engine::allocate() {
             head8 = Buf(size_t(lm_head.rows) * H);
             head8s = Buf(size_t(lm_head.rows) * H / 16 * 2);
         }
-        if (lm_head.type == GGML_Q5_K)
+        if (head_host) head8_to_host();
+        else if (lm_head.type == GGML_Q5_K)
             tqllm_cuda::q5k_to_i8(lm_head.p, const_cast<int8_t *>(w8()), const_cast<__half *>(s8()), lm_head.rows, int(H), stream);
         else tqllm_cuda::q6k_to_i8(lm_head.p, const_cast<int8_t *>(w8()), const_cast<__half *>(s8()), lm_head.rows, int(H), stream);
         sync_ck();
@@ -594,9 +747,7 @@ void Qwen35Engine::allocate() {
         mtp.draft_head = {put(mtp_draft_q6k_host.data(), mtp_draft_q6k_host.size()), GGML_Q6_K, int(mtp.draft_ids.size()),
                           int(cfg.hidden)};
     std::vector<char>().swap(mtp_draft_q6k_host);
-    // layer split (fork addition): the table goes to mapped host memory (portable) as well, so that both GPUs read it:
-    // device 1's first layer and device 0's drafter look tokens up (one row per token)
-    if (fmt_target && !cfg.tied && (opt.embed_host || split_at || tp)) {
+    if (fmt_target && !cfg.tied && opt.embed_host) {
         size_t bytes = 0;  // raw GGUF rows: one token's row is read per lookup
         const size_t n = size_t(embed.rows) * embed.cols;
         if (embed.type == GGML_Q4_K) bytes = n / 256 * 144;
@@ -647,9 +798,7 @@ void Qwen35Engine::allocate() {
             }
             gemm_w = Buf(mx * 2);
             // opt-in (--prefill-fp8 on, sm_89+): faster prefill but KLD ~0.01 vs FP16 prefill, so off by default
-            // (not with a layer split: the FP8 / int8 GEMM objects hold one device's buffers)
-            if ((opt.prefill_fp8 == 1 || (opt.prefill_fp8 < 0 && !opt.exact && tqllm_cuda::Fp8Gemm::default_on())) && !gemm_w_rows &&
-                !split_at && !tp) {
+            if ((opt.prefill_fp8 == 1 || (opt.prefill_fp8 < 0 && !opt.exact && tqllm_cuda::Fp8Gemm::default_on())) && !gemm_w_rows) {
                 if (tqllm_cuda::Fp8Gemm::supported()) {
                     size_t mk = 0;
                     for (const auto & L : layer)
@@ -683,15 +832,35 @@ void Qwen35Engine::allocate() {
                     for (const Mat * m : {&L.w_gate, &L.w_up, &L.w_down, &L.wq, &L.wk, &L.wv, &L.wo, &L.w_qkv, &L.w_z,
                                           &L.w_a, &L.w_b, &L.w_out, &L.w_mix, &L.w_gu})
                         if (m->p && m->fmt) mk = std::max(mk, size_t(m->cols));
+                // The int8 weight operand can live in gemm_w behind the FP16 dequant of the largest matrix whose format
+                // has no dequant_i8 (an int8 GEMM reads only one of the two, and gemm_w is otherwise free between GEMMs):
+                // no extra VRAM when those matrices are at most half the largest. cuBLAS and cuBLASLt share blas_ws.
+                size_t e_h = 0;  // elements of the largest matrix the int8 path dequantises to FP16 first
+                for (const auto & L : layer)
+                    for (const Mat * m : {&L.w_gate, &L.w_up, &L.w_down, &L.wq, &L.wk, &L.wv, &L.wo, &L.w_qkv, &L.w_z,
+                                          &L.w_a, &L.w_b, &L.w_out, &L.w_mix, &L.w_gu})
+                        if (m->p && m->fmt) {
+                            if (const auto * ps = m->fmt->parts()) {
+                                for (const auto & p : *ps)
+                                    if (!p.fmt->has_dequant_i8()) e_h = std::max(e_h, size_t(p.rows) * p.cols);
+                            } else if (!m->fmt->has_dequant_i8()) {
+                                e_h = std::max(e_h, size_t(m->rows) * m->cols);
+                            }
+                        }
+                const size_t w8_off = (e_h * 2 + 255) / 256 * 256;
+                int8_t * w8 = w8_off + mx <= mx * 2 && !tqllm::debug_on("i8_own_w8") ? static_cast<int8_t *>(gemm_w.p) + w8_off : nullptr;
+                blas_ws = Buf(size_t(32) << 20);
                 i8 = std::make_unique<tqllm_cuda::Int8Gemm>();
-                i8->init(mx, size_t(NBUF) * mk, int(mr), NBUF);
-                i8_init[0] = mx, i8_init[1] = size_t(NBUF) * mk, i8_init[2] = mr, i8_init[3] = size_t(NBUF);  // split: stage 0's copy
+                i8->init(mx, size_t(NBUF) * mk, int(mr), NBUF, w8, blas_ws.p, size_t(32) << 20);
                 if (!fp8_sw.p) fp8_sw = Buf(size_t(mr) * 4);
-                std::fprintf(stderr, "tqllm: prefill GEMMs in int8 (per-row x per-token scales; --prefill-int8 off for FP16)\n");
+                sm_ax = Buf(mk * 4);
+                sm_s = Buf(mk * 4);
+                std::fprintf(stderr, "tqllm: prefill GEMMs in int8 (per-row x per-token scales%s; --prefill-int8 off for FP16)\n",
+                             w8 ? ", int8 weights in the FP16 scratch" : "");
             }
             gemm_c_bytes = size_t(NBUF) * mr * 4;
             gemm_c = Buf(gemm_c_bytes);
-            blas_ws = Buf(size_t(32) << 20);
+            if (!blas_ws.p) blas_ws = Buf(size_t(32) << 20);
             cb(cublasSetWorkspace(blas, blas_ws.p, size_t(32) << 20));
         }
     }
@@ -831,19 +1000,21 @@ void Qwen35Engine::load_dflash(const std::string & path) {
     for (double v : f.kv.at(A + "target_layers").arr) dfl.target_ids.push_back(int(v));
     const int nl = int(f.num(A + "block_count"));
     if (dfl.dspark ? dfl.hd != 256 || dfl.rank != 256 || dfl.heads / dfl.kvheads > 8
-                   : dfl.hd != 128 || dfl.topk != 16 || (!dfl.dspine && int(f.num(A + "conv_kernel_size")) != 2) || F != int(cfg.ffn) * (tp ? 2 : 1))  // fork: cfg.ffn is per GPU under TP
+                   : !qwen35::dflash2_shape_ok(dfl.hd, dfl.topk, dfl.dspine ? 2 : int(f.num(A + "conv_kernel_size")), F))
         throw std::runtime_error(dfl.dspark ? "unsupported DSpark drafter shape" : "unsupported DFlash2 drafter shape");
     const int nf = int(dfl.target_ids.size()), qd = dfl.heads * dfl.hd, kd = dfl.kvheads * dfl.hd;
     dfl.fc = to_tq3(f, {"fc.weight"}, nf * H);
     dfl.enc_norm = f32_of(f, "enc.output_norm.weight", H);
     dfl.out_norm = f32_of(f, "output_norm.weight", H);
     if (dfl.dspark) {
-        dfl.sel_prev = vocab_table(f, "markov_w1.weight", dfl.rank);
-        dfl.sel_next = vocab_table(f, "markov_w2.weight", dfl.rank);
+        dfl.sel_prev = {vocab_table(f, "markov_w1.weight", dfl.rank)};
+        dfl.sel_next = {vocab_table(f, "markov_w2.weight", dfl.rank)};
     } else if (!dfl.dspine) {
         dfl.sel_hidden = to_tq3(f, {"selector_hidden.weight"}, H);
-        dfl.sel_prev = bf16_table(f, "selector_predecessor.weight", uint64_t(cfg.vocab) * dfl.rank);
-        dfl.sel_next = bf16_table(f, "selector_successor.weight", uint64_t(cfg.vocab) * dfl.rank);
+        const std::string sp = "selector_predecessor.weight", ss = "selector_successor.weight";
+        const bool q4k = q4k_rows(f, sp, dfl.rank) && q4k_rows(f, ss, dfl.rank);
+        dfl.sel_prev = sel_table(f, sp, dfl.rank, q4k);
+        dfl.sel_next = sel_table(f, ss, dfl.rank, q4k);
     }
     std::vector<std::string> kv_names;
     for (int l = 0; l < nl; ++l) {
@@ -900,6 +1071,17 @@ void Qwen35Engine::load_dflash(const std::string & path) {
         ck(cudaMemcpy(d_gate.p, ones.data(), ones.size() * 2, cudaMemcpyHostToDevice));
         dfl_part = Buf(size_t(tqllm_cuda::attention_gen256_partial_floats(dfl.heads, int(context_), dfl.nb)) * 4);
     }
+    // block scratch at the drafter's widths: a MoE target's FFN (512 per expert) and attention buffers are narrower
+    dd_t = Buf(B * qwen35::dflash_mix_cols(qd + 2 * kd, F) * 2);
+    dd_act = Buf(B * size_t(F) * 2);
+    dd_q = Buf(B * size_t(qd) * 2);
+    dd_o = Buf(B * size_t(qd) * 2);
+    dd_part = Buf(size_t(tqllm_cuda::attention_gen_partial_floats(
+                      dfl.heads, qwen35::dflash_attn_rows(dfl.ring, dfl.retr ? 128 * 16 + dfl.recent + dfl.block + 64 : 0,
+                                                          int(context_)),
+                      dfl.block)) * 4);
+    if (size_t(nf) * H > xh_cols || size_t(F) > xh_cols || size_t(qd) > xh_cols)
+        throw std::runtime_error("DFlash2 drafter wider than the input scratch");
     d_vals = Buf(B * 16 * 4);
     d_idx = Buf(B * 16 * 4);
     d_cand = Buf(B * 16 * 4);
@@ -937,16 +1119,20 @@ void Qwen35Engine::load_dflash(const std::string & path) {
     } else if (!opt.draft_vocab.empty() && has_head8()) {
         const uint64_t nd = uint64_t(dsub_rows);
         Buf w8(nd * H), sc8(nd * H / 16 * 2);
-        tqllm_cuda::gather_rows(this->w8(), w8.p, dsub_ids.as<uint32_t>(), int(nd), int64_t(H), stream);
-        tqllm_cuda::gather_rows(s8(), sc8.p, dsub_ids.as<uint32_t>(), int(nd), int64_t(H) / 16 * 2, stream);
+        if (h8_host) head8_rows_from_host(w8.as<int8_t>(), sc8.as<__half>(), int(nd));
+        else {
+            tqllm_cuda::gather_rows(this->w8(), w8.p, dsub_ids.as<uint32_t>(), int(nd), int64_t(H), stream);
+            tqllm_cuda::gather_rows(s8(), sc8.p, dsub_ids.as<uint32_t>(), int(nd), int64_t(H) / 16 * 2, stream);
+        }
         dsub_w = Buf(nd * H / 2);
         dsub_s = Buf(nd * H / 32 * 4);
         tqllm_cuda::u4h_from_i8h(w8.as<int8_t>(), sc8.as<__half>(), dsub_w.as<uint8_t>(), dsub_s.as<__half2>(),
                                  int64_t(nd) * H, stream);
         tqllm_cuda::u4h_tune(dsub_w.as<uint8_t>(), dsub_s.as<__half2>(), int(nd), H, stream);
         sync_ck();
-    } else if (const char * dv2 = opt.draft_vocab.c_str(); *dv2 && lm_head.fmt && lm_head.type == GGML_TQ4) {
-        // TQ4 LM head: the draft vocabulary rows gathered into a smaller TQ4 matrix (codes [rows][H / 2], scales [rows][H / 128])
+    } else if (const char * dv2 = opt.draft_vocab.c_str(); *dv2 && lm_head.fmt && lm_head.fmt->row_bytes(int(H)) && !lm_head.fmt->parts()) {
+        // LM head of a row-sliceable format (TQ4, NVF4, ...): the draft vocabulary rows gathered into a smaller matrix of
+        // the same format (data and aux rows, row_bytes / aux_row_bytes)
         std::ifstream in(dv2);
         std::string magic;
         uint64_t nv = 0, nd = 0;
@@ -957,10 +1143,11 @@ void Qwen35Engine::load_dflash(const std::string & path) {
             if (!(in >> id) || id >= cfg.vocab) throw std::runtime_error("bad id in draft vocab file");
         dsub_ids = Buf(nd * 4);
         ck(cudaMemcpyAsync(dsub_ids.p, ids.data(), nd * 4, cudaMemcpyHostToDevice, stream));
-        dsub_w = Buf(nd * H / 2);
-        dsub_s = Buf(nd * H / 128 * 2);
-        tqllm_cuda::gather_rows(lm_head.p, dsub_w.p, dsub_ids.as<uint32_t>(), int(nd), int64_t(H) / 2, stream);
-        tqllm_cuda::gather_rows(lm_head.aux, dsub_s.p, dsub_ids.as<uint32_t>(), int(nd), int64_t(H) / 128 * 2, stream);
+        const size_t rb = lm_head.fmt->row_bytes(int(H)), ab = lm_head.fmt->aux_row_bytes(int(H));
+        dsub_w = Buf(nd * rb);
+        if (ab) dsub_s = Buf(nd * ab);
+        tqllm_cuda::gather_rows(lm_head.p, dsub_w.p, dsub_ids.as<uint32_t>(), int(nd), int64_t(rb), stream);
+        if (ab) tqllm_cuda::gather_rows(lm_head.aux, dsub_s.p, dsub_ids.as<uint32_t>(), int(nd), int64_t(ab), stream);
         sync_ck();
         dsub_mat = lm_head;
         dsub_mat.p = dsub_w.p;
@@ -978,13 +1165,77 @@ void Qwen35Engine::load_dflash(const std::string & path) {
 
 void Qwen35Engine::build_head4() {
     const int64_t n = int64_t(lm_head.rows) * cfg.hidden;
-    head4 = Buf(size_t(n / 2));
-    head4s = Buf(size_t(n / 32) * 4);
-    tqllm_cuda::u4h_from_i8h(w8(), s8(), head4.as<uint8_t>(), head4s.as<__half2>(), n, stream);
-    tqllm_cuda::u4h_tune(head4.as<uint8_t>(), head4s.as<__half2>(), lm_head.rows, int(cfg.hidden), stream);
+    if (head_k3 && cfg.hidden % 256) head_k3 = false;
+    head4 = Buf(head_k3 ? size_t(n / 256) * 96 : size_t(n / 2));
+    head4s = Buf(head_k3 ? size_t(n / 256) * 20 : size_t(n / 32) * 4);
+    auto convert = [&](const int8_t * w, const __half * s, int64_t r0, int64_t nr) {
+        const int64_t H = cfg.hidden;
+        if (head_k3)
+            tqllm_cuda::k3_from_i8h(w, s, head4.as<uint8_t>() + r0 * H / 256 * 96, head4s.as<uint8_t>() + r0 * H / 256 * 20,
+                                    nr * H, stream);
+        else
+            tqllm_cuda::u4h_from_i8h(w, s, head4.as<uint8_t>() + r0 * H / 2, head4s.as<__half2>() + r0 * H / 32, nr * H, stream);
+    };
+    if (h8_host) {  // the int8 rows come back a chunk at a time by the copy engine: no kernel reads host memory
+        const int H = int(cfg.hidden), rows = lm_head.rows, chunk = std::min(rows, kHead8Chunk);
+        Buf w(size_t(chunk) * H), s(size_t(chunk) * H / 16 * 2);
+        const auto * hw = static_cast<const int8_t *>(h8_host);
+        const auto * hs = reinterpret_cast<const char *>(hw + size_t(rows) * H);
+        for (int r0 = 0; r0 < rows; r0 += chunk) {
+            const int nr = std::min(chunk, rows - r0);
+            ck(cudaMemcpyAsync(w.p, hw + size_t(r0) * H, size_t(nr) * H, cudaMemcpyHostToDevice, stream));
+            ck(cudaMemcpyAsync(s.p, hs + size_t(r0) * H / 16 * 2, size_t(nr) * H / 16 * 2, cudaMemcpyHostToDevice, stream));
+            convert(w.as<int8_t>(), s.as<__half>(), r0, nr);
+        }
+        sync_ck();  // the staging is freed with this scope
+    } else convert(w8(), s8(), 0, lm_head.rows);
+    if (head_k3) tqllm_cuda::k3_tune(head4.as<uint8_t>(), head4s.as<uint8_t>(), lm_head.rows, int(cfg.hidden), stream);
+    else tqllm_cuda::u4h_tune(head4.as<uint8_t>(), head4s.as<__half2>(), lm_head.rows, int(cfg.hidden), stream);
     h2_vals = Buf(size_t(NB) * 16 * 4);
     h2_idx = Buf(size_t(NB) * 16 * 4);
     h2_scr = Buf(size_t(NB) * 64 * 16 * 8);
+    hs.init(lm_head.rows, int(cfg.hidden), NB, head_fp(), head4s.p, stream);  // first-pass error table (exact sampling)
+    sync_ck();
+}
+
+
+// head in host memory: the int8 copy is built on the device a row chunk at a time and copied to host memory by the copy
+// engine (no kernel touches host memory: zero-copy beside the copy engine's DMA faults PCIe GPUs); the load peak is one chunk
+void Qwen35Engine::head8_to_host() {
+    const int H = int(cfg.hidden), rows = lm_head.rows, chunk = std::min(rows, kHead8Chunk);
+    const bool q5 = lm_head.type == GGML_Q5_K;
+    const size_t qrow = size_t(H) / 256 * (q5 ? 176 : 210);
+    Buf w(size_t(chunk) * H), s(size_t(chunk) * H / 16 * 2);
+    auto * hw = static_cast<int8_t *>(h8_host);
+    auto * hs = reinterpret_cast<char *>(hw + size_t(rows) * H);
+    for (int r0 = 0; r0 < rows; r0 += chunk) {
+        const int nr = std::min(chunk, rows - r0);
+        const char * src = static_cast<const char *>(lm_head.p) + size_t(r0) * qrow;
+        if (q5) tqllm_cuda::q5k_to_i8(src, w.as<int8_t>(), s.as<__half>(), nr, H, stream);
+        else tqllm_cuda::q6k_to_i8(src, w.as<int8_t>(), s.as<__half>(), nr, H, stream);
+        ck(cudaMemcpyAsync(hw + size_t(r0) * H, w.p, size_t(nr) * H, cudaMemcpyDeviceToHost, stream));
+        ck(cudaMemcpyAsync(hs + size_t(r0) * H / 16 * 2, s.p, size_t(nr) * H / 16 * 2, cudaMemcpyDeviceToHost, stream));
+    }
+    sync_ck();
+}
+
+// the int8 head rows of dsub_ids (host memory) into w [n][H] / sc [n][H / 16] by the copy engine
+void Qwen35Engine::head8_rows_from_host(int8_t * w, __half * sc, int n) {
+    const size_t H = cfg.hidden, sb = H / 16 * 2;
+    std::vector<uint32_t> ids(static_cast<size_t>(n));
+    ck(cudaMemcpyAsync(ids.data(), dsub_ids.p, size_t(n) * 4, cudaMemcpyDeviceToHost, stream));
+    sync_ck();
+    const auto * hw = static_cast<const char *>(h8_host);
+    const char * hs = hw + size_t(lm_head.rows) * H;
+    std::vector<void *> dst; std::vector<const void *> src; std::vector<size_t> bytes;
+    for (int i = 0; i < n; ++i) {
+        dst.push_back(reinterpret_cast<char *>(w) + size_t(i) * H); src.push_back(hw + size_t(ids[size_t(i)]) * H); bytes.push_back(H);
+        dst.push_back(reinterpret_cast<char *>(sc) + size_t(i) * sb); src.push_back(hs + size_t(ids[size_t(i)]) * sb); bytes.push_back(sb);
+    }
+    for (size_t at = 0; at < dst.size(); at += 8192) {
+        const size_t cnt = std::min<size_t>(8192, dst.size() - at);
+        ck(tqllm_cuda::memcpy_batch_async(dst.data() + at, src.data() + at, bytes.data() + at, cnt, stream));
+    }
     sync_ck();
 }
 

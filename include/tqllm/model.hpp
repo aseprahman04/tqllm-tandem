@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 namespace tqllm {
+struct StateBlob;  // src/kv/conversation_state.hpp
 struct WeightInfo { std::string name; uint8_t dtype; std::vector<uint64_t> shape; uint64_t offset; uint64_t bytes; };
 class Model {
 public:
@@ -39,6 +40,9 @@ public:
     // Sampling for generate_spec: temperature 0 = greedy; top_k <= 16, top_p, seed.
     void set_sampling(float temperature, float top_p = 1.f, int top_k = 0, uint64_t seed = 0, float presence = 0.f);
     void set_penalties(float repeat = 1.f, float frequency = 0.f);  // after set_sampling: repeat (1 = off) / frequency penalty
+    // Runtime LoRA (EngineOptions::lora): adapters loaded, and the active slot's scales for its next request (one per adapter)
+    int lora_count() const;
+    void set_lora(const std::vector<float> & scales);
     void set_ignore_eos(bool on);  // decode to max_tokens through end-of-sequence tokens (fixed-length benchmarks)
     void set_first_token_hook(std::function<void()> hook);  // the next spec_begin calls it once its first token is picked
     void set_continuation(int phase);  // thinking budget: 1 phase 1, 2 phase 2 (continues phase 1), 0 neither (Engine::set_continuation)
@@ -50,7 +54,9 @@ public:
     bool kv_idle_step();
     bool has_drafter() const;  // a DFlash2 drafter is loaded (-md)
     bool native_mtp() const;   // --mtp: the model's own MTP head drafts
+    bool adaptive_depth() const;   // depth 0 to spec_begin: the engine picks each step's drafts
     std::string fit_note() const;  // what the memory fit chose instead of the defaults (KV, context, buffers), or empty
+    std::string kernels() const;   // the kernel families the load picked (Inkling-2-Mini CUDA: experts / dense), or empty
     bool incremental() const;  // spec_begin / spec_advance / spec_finish available (chunked prefill), with or without a drafter
     void select_slot(int slot);
     // Image embeddings for the next spec_begin on the active slot: prompt tokens [at, at + nx * ny) are placeholders;
@@ -67,14 +73,27 @@ public:
     void spec_step(const std::vector<int> & slots, std::vector<char> & done);
     void spec_abort(int slot);  // a failed request: free the slot (Engine::spec_abort)
     std::vector<uint32_t> spec_finish(uint64_t * stats = nullptr);
+    bool spec_cut(int slot) const;  // the engine ended this slot's answer early (out of K / V pages): finish_reason "length"
     // ids generated so far by a begun slot (streaming); a reference into the engine, valid until its next step / begin
     const std::vector<uint32_t> & spec_tokens(int slot = 0) const;
     uint32_t prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const;  // prompt tokens the slot would reuse
+    bool share_kept(int slot, const std::vector<uint32_t> & prompt);  // slot's kept prompt state lent to the park (Engine::share_kept)
+    // the slot's kept conversation state as a blob (nullptr: none / unsupported); import into an idle slot ("" or why not)
+    std::unique_ptr<StateBlob> export_state(int slot);
+    std::string import_state(int slot, const StateBlob & blob);
+    // across boxes (engine thread only): the best kept state for a prompt as a copy; a fetched one into the park; drop after an ack
+    std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity);
+    std::string adopt_state(StateBlob blob);
+    void release_state(uint64_t conv);
+    // while idle: prefill what the slot's next prompt is expected to begin with (Engine::prefill_ahead); true: prefilled
+    bool prefill_ahead(int slot, const std::vector<uint32_t> & prefix);
     // Drafter target features [P][nf * hidden] (BF16 bits) of every position of `tokens` (prefilled from 0); returns nf.
     int drafter_features(const std::vector<uint32_t> & tokens, std::vector<uint16_t> & feats);
     // Prefill tokens at positions [pos, pos + n) without the LM head (KV and recurrent state only); false: unsupported.
     bool prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos);
     void synchronize();
+    // --split layer, ranks > 0: make rank 0's engine calls until it stops (no HTTP server on these ranks)
+    void follow();
     uint32_t layers() const;
     uint32_t hidden_size() const;
     uint32_t vocab_size() const;

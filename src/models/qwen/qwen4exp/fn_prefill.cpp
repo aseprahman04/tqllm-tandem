@@ -1,7 +1,9 @@
 // Flash-Next layer-major prefill: dense sub-chunks, then the routed experts once per layer from the expert banks and the staged groups.
 #include "debug.hpp"
 #include "fn_model.hpp"
+#include "fn_ablate.hpp"
 #include "decode_rules.hpp"
+#include "host_expert_tier.hpp"
 
 std::vector<int> DecodeModel::stage_plan(const MixedExpertCache & cache, int layer) {
     std::vector<int> plan; const bool bank = cache.bank_ready(layer);
@@ -30,10 +32,54 @@ void DecodeModel::stage_alloc(PrefillStage & st, size_t need, int K) {
     for (int b = 0; b < 2; ++b) ck(cudaEventRecord(st.done[b], nullptr));
 }
 
-void DecodeModel::stage_upload(PrefillStage & st, const MixedExpertCache & cache, int layer, int g) {
+// the pinned host ring: both halves of `need` bytes (grown after every copy and read-ahead from it is done)
+static void ring_grow(DecodeModel::PrefillStage & st, size_t need) {
+    if (st.ring_bytes >= need) return;
+    if (st.pre.valid()) st.pre.get();
+    ck(cudaDeviceSynchronize());
+    for (auto & r : st.ring) { if (r) ck(cudaFreeHost(r)); r = nullptr; }
+    for (auto & r : st.ring) ck(cudaMallocHost(reinterpret_cast<void **>(&r), need));
+    st.ring_bytes = need; st.ring_layer = -1;
+}
+
+void DecodeModel::stage_upload(PrefillStage & st, MixedExpertCache & cache, int layer, int g) {
     const auto lay = cache.bank_layout(layer); size_t off[6]; stage_offsets(lay, st.K, off);
-    const int b = g & 1; ck(cudaStreamWaitEvent(st.copy, st.done[b], 0));
+    const int b = (g + st.half0) & 1; ck(cudaStreamWaitEvent(st.copy, st.done[b], 0));
     const size_t g0 = size_t(g) * st.K, g1 = std::min(st.plan.size(), g0 + size_t(st.K));
+    if (lay.host_tier) {  // per-expert blocks: the tier's, or read from the drive into the ring
+        HostExpertTier & tier = *cache.host_tier();
+        // layer-outer: the layer's ring half holds every expert read for it (slot = expert id), so its later chunks
+        // upload them again from RAM; else this staging half's ring holds the group's reads (slot = position)
+        const bool whole = st.outer && st.ring_layer == layer;
+        const int rb = whole ? (layer & 1) : b;
+        if (!whole) {
+            if (st.pre.valid()) st.pre.get();
+            ring_grow(st, size_t(st.K) * lay.block);
+            ck(cudaEventSynchronize(st.ready[b]));  // this half's last upload has read its ring
+        }
+        cache.tier_before(st.copy);  // an evicted expert's device-to-host copy into the tier lands before it is read here
+        std::vector<const char *> src(g1 - g0); std::vector<int> cold; std::vector<char *> into;
+        for (size_t r = g0; r < g1; ++r) {
+            const int e = st.plan[r];
+            char * slot = st.ring[rb] + (whole ? size_t(e) : r - g0) * lay.block;
+            if (const char * p = tier.find(layer, e)) src[r - g0] = p;
+            else if (whole && st.ring_have[size_t(e)]) src[r - g0] = slot;
+            else { cold.push_back(e); into.push_back(slot); src[r - g0] = slot; if (whole) st.ring_have[size_t(e)] = 1; }
+        }
+        tier.read_into(layer, cold, into);
+        for (size_t r = g0; r < g1; ++r) {
+            size_t po = 0;
+            for (int i = 0; i < 6; ++i) {
+                if (lay.piece[i]) ck(cudaMemcpyAsync(st.half[b] + off[i] + (r - g0) * lay.piece[i], src[r - g0] + po, lay.piece[i], cudaMemcpyHostToDevice, st.copy));
+                po += lay.piece[i];
+            }
+        }
+        st.copy_bytes += double(g1 - g0) * lay.block;
+        ck(cudaEventRecord(st.ready[b], st.copy));
+        if (whole) { if (!st.ring_ev[rb]) ck(cudaEventCreateWithFlags(&st.ring_ev[rb], cudaEventDisableTiming)); ck(cudaEventRecord(st.ring_ev[rb], st.copy)); }
+        cache.tier_after(st.ready[b]);  // the tier reuses the blocks read here only after these copies
+        return;
+    }
     for (size_t r0 = g0; r0 < g1;) {
         size_t r1 = r0 + 1; while (r1 < g1 && st.plan[r1] == st.plan[r1 - 1] + 1) ++r1;
         const char * src = lay.src0 + size_t(st.plan[r0]) * lay.block; size_t po = 0;
@@ -47,14 +93,54 @@ void DecodeModel::stage_upload(PrefillStage & st, const MixedExpertCache & cache
     ck(cudaEventRecord(st.ready[b], st.copy));
 }
 
-void DecodeModel::stage_begin(PrefillStage & st, const MixedExpertCache & cache, int layer) {
+// layer-outer with a host tier: `layer`'s ring half takes its streamed experts (slot = expert id). Once every upload of
+// the layer two back (the same half) is done, the half is this layer's: its read-ahead (if it ran) is kept.
+static void ring_take(DecodeModel::PrefillStage & st, MixedExpertCache & cache, int layer, size_t block) {
+    const int rb = layer & 1;
+    if (st.pre_layer == layer) { if (st.pre.valid()) st.pre.get(); st.ring_have = st.pre_read; }
+    else {
+        if (st.pre.valid()) st.pre.get();
+        ring_grow(st, size_t(cache.experts()) * block);
+        if (st.ring_ev[rb]) ck(cudaEventSynchronize(st.ring_ev[rb]));
+        st.ring_have.assign(size_t(cache.experts()), 0);
+    }
+    st.pre_layer = -1; st.ring_layer = layer;
+}
+
+void DecodeModel::stage_prefetch(PrefillStage & st, MixedExpertCache & cache, int layer) {
+    if (!st.outer || layer >= cache.layers() || !st.copy || !cache.has_layout(layer)) return;
+    const auto lay = cache.bank_layout(layer);
+    if (!lay.host_tier || st.layer == layer || st.ring_layer == layer) return;
+    if (st.pre.valid()) st.pre.get();
+    if (st.ring_bytes < size_t(cache.experts()) * lay.block) return;  // grown when the layer is staged
+    const int rb = layer & 1;
+    if (st.ring_ev[rb]) ck(cudaEventSynchronize(st.ring_ev[rb]));  // the uploads of the layer two back read this half
+    HostExpertTier & tier = *cache.host_tier();
+    st.pre_read.assign(size_t(cache.experts()), 0);
+    std::vector<int> ids; std::vector<char *> into;
+    for (int e : stage_plan(cache, layer))
+        if (tier.peek(layer, e) < 0) { ids.push_back(e); into.push_back(st.ring[rb] + size_t(e) * lay.block); st.pre_read[size_t(e)] = 1; }
+    st.pre_layer = layer;
+    st.pre = std::async(std::launch::async, [&tier, layer, ids = std::move(ids), into = std::move(into)] { tier.read_into(layer, ids, into); });
+}
+
+void DecodeModel::stage_restart(PrefillStage & st, MixedExpertCache & cache, int layer) {
+    if (st.layer != layer || st.cache != &cache || st.plan.size() <= size_t(st.K)) return;  // one group stays staged
+    st.plan = stage_plan(cache, layer); st.issued = 0;
+    const int groups = int((st.plan.size() + size_t(st.K) - 1) / size_t(st.K));
+    for (; st.issued < std::min(groups, 2); ++st.issued) stage_upload(st, cache, layer, st.issued);
+}
+
+void DecodeModel::stage_begin(PrefillStage & st, MixedExpertCache & cache, int layer) {
     if (st.layer == layer && st.cache == &cache) return;
     st.cache = &cache; st.layer = layer; st.issued = 0;
+    st.half0 = st.K >= cache.experts() ? (layer & 1) : 0;  // a whole layer per group (layer-outer): the layers alternate halves
     // no prepacked file (a GB10 keeps every expert in its bank): nothing to stage, prefill_layer fills the bank instead
     const auto lay = cache.bank_layout(layer);
-    if (!lay.src0) { st.plan.clear(); return; }
+    if (!lay.streamable()) { st.plan.clear(); return; }
     const size_t need = tqllm::stage_need(lay.piece, st.K);
     if (need > st.half_bytes) { stage_alloc(st, need, st.K); st.cache = &cache; st.layer = layer; st.issued = 0; }  // before any upload
+    if (st.outer && lay.host_tier) ring_take(st, cache, layer, lay.block);
     st.plan = stage_plan(cache, layer);
     const int groups = int((st.plan.size() + size_t(st.K) - 1) / size_t(st.K));
     for (; st.issued < std::min(groups, 2); ++st.issued) stage_upload(st, cache, layer, st.issued);
@@ -71,7 +157,8 @@ void DecodeModel::release_prefill() {
     }
     auto & st = stage();
     if (!keep) { for (auto & hp : st.half) if (hp) { ck(cudaFree(hp)); hp = nullptr; } st.half_bytes = 0; st.K = 0; }
-    st.layer = -1; st.cache = nullptr; st.plan.clear(); st.issued = 0;
+    if (st.pre.valid()) st.pre.get();
+    st.layer = -1; st.cache = nullptr; st.plan.clear(); st.issued = 0; st.pre_layer = -1; st.ring_layer = -1;
     if (!keep) { cp.rt.qsa_batch.reset(); tqllm_cuda::fn_gdn_release_workspaces(); }
     ++cp.rt.prefill_epoch;
     if (res_keep && res_keep->count > size_t(64) * width) { PersistentAlloc keep; res_keep.reset(); res_keep = std::make_unique<Device<float>>(size_t(64) * width); }
@@ -82,9 +169,11 @@ void DecodeModel::release_prefill() {
 
 void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * ple_rows, MixedExpertCache & cache, AttentionState * att_override,
                                 __nv_bfloat16 * wide_b) {
-    const int sub = std::max(16, cp.rt.sub_req > 0 ? std::min(cp.run.tune.sub, cp.rt.sub_req) : cp.run.tune.sub), stage_k = std::max(1, cp.run.tune.stage);
+    const int sub = std::max(16, cp.rt.sub_req > 0 ? std::min(cp.run.tune.sub, cp.rt.sub_req) : cp.run.tune.sub),
+              stage_k = std::max(1, cp.rt.prefill_stage > 0 ? cp.rt.prefill_stage : cp.run.tune.stage);
     const int K = c.topk, A = n * K, E = c.experts, ff = c.expert_ff;
     auto & st = stage();
+    st.blocks = cp.rt.expert_blocks ? &cp.rt.expert_blocks : nullptr;
     if (!st.copy || st.K != stage_k) {  // staging banks sized for the largest expert block of any layer
         size_t need = 0;
         for (int l = 0; l < c.layers; ++l) {
@@ -118,11 +207,13 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     if (st.ids_cap < size_t(A)) { if (st.ids_host) ck(cudaFreeHost(st.ids_host)); st.ids_cap = std::max({size_t(A), 2 * st.ids_cap, size_t(1) << 20});
                                  ck(cudaMallocHost(reinterpret_cast<void **>(&st.ids_host), st.ids_cap * 4)); }
     const PrefillSink base{wide, pf_inject->p, pf_xr->p, pf_routed->p, pf_weights->p, pf_sw->p, pf_sd->p, 0, wide_b};
+    const bool cut = !state_cuts.empty() && on_state_cut && !att_override; cut_calls += cut;
     for (int d = 0; d < n; d += sub) {
         const int nd = std::min(sub, n - d); ArenaMark scratch;
         auto rows = std::make_unique<Device<float>>(Device<float>::View{}, wide ? wide + size_t(d) * width : nullptr, size_t(nd) * width);
         PrefillSink sk = base; sk.off = d;
         layer_forward(layer, rows, nd, ple_rows ? ple_rows + size_t(d) * h : nullptr, att_override, cache, nullptr, &sk);
+        if (cut) for (const auto & [off, w] : state_cuts) if (d + nd == off) { on_state_cut(layer, w); ++cut_fired[w & 1]; }
     }
     lmark(0);
     ck(cudaMemcpyAsync(st.ids_host, pf_routed->p, size_t(A) * 4, cudaMemcpyDeviceToHost, nullptr)); ck(cudaStreamSynchronize(nullptr));
@@ -158,8 +249,8 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     std::vector<char> planned(size_t(E), 0); for (int e : st.plan) planned[size_t(e)] = 1;
     std::vector<int> hot;
     // without a prepacked file every routed expert goes through the bank (prepare loads the missing ones)
-    for (int e = 0; e < E; ++e) if (cnt[size_t(e)] && !planned[size_t(e)]) (cache.resident(layer, e) || !lay.src0 ? hot : st.plan).push_back(e);
-    require(st.plan.empty() || lay.src0, "layer-major prefill: experts to stream but no prepacked expert file (--experts)");
+    for (int e = 0; e < E; ++e) if (cnt[size_t(e)] && !planned[size_t(e)]) (cache.resident(layer, e) || !lay.streamable() ? hot : st.plan).push_back(e);
+    require(st.plan.empty() || lay.streamable(), "layer-major prefill: experts to stream but no prepacked expert file (--experts)");
     const int groups = int((st.plan.size() + size_t(st.K) - 1) / size_t(st.K));
     for (; st.issued < std::min(groups, 2); ++st.issued) stage_upload(st, cache, layer, st.issued);
     // per-slot assignment lists of every pass, uploaded once: [counts W][groups W x cap]
@@ -170,7 +261,15 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         for (size_t i = 0; i < experts.size(); ++i) { ps.slot_of[size_t(experts[i])] = slots[i]; ps.cap = std::max(ps.cap, cnt[size_t(experts[i])]); }
         ps.at = total; total += size_t(W) * (1 + ps.cap); passes.push_back(std::move(ps));
     };
-    if (!hot.empty()) { const int cap = cache.plan_slots(layer); const auto slots = cache.prepare(layer, hot); plan_pass(hot, slots, cap); }
+    // experts read from the GGUF on demand: a layer whose bank the plan borrowed computes its routed experts through a small
+    // temporary bank, released after its passes (a bank sized to the free memory took the room the plan counted on: "out
+    // of memory: attention KV page", .77 8.5K prompt); the refill after the prompt rebuilds it
+    constexpr int kTempBankSlots = 64;
+    const bool temp_bank = !lay.streamable() && borrowed && !cache.bank_ready(layer) && !hot.empty();
+    const int bank_cap = hot.empty() ? 0 : temp_bank ? cache.plan_slots_at_most(layer, kTempBankSlots) : cache.plan_slots(layer);
+    const auto hot_passes = tqllm::flashnext::bank_passes(hot, size_t(bank_cap), [&](int e) { return cache.resident(layer, e); });
+    require(hot_passes.size() == 1 || groups == 0, "layer-major prefill: bank passes beside staged experts");
+    if (!hot.empty()) { const auto slots = cache.prepare(layer, hot_passes[0]); plan_pass(hot_passes[0], slots, bank_cap); }
     for (int g = 0; g < groups; ++g) {
         const size_t g0 = size_t(g) * st.K, g1 = std::min(st.plan.size(), g0 + size_t(st.K));
         std::vector<int> ex, sl;
@@ -258,7 +357,7 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     size_t off[6]; stage_offsets(lay, st.K, off);
     const int next = layer + 1 < c.layers ? layer + 1 : -1;
     for (int g = 0; g < groups; ++g) {
-        const int b = g & 1; ck(cudaStreamWaitEvent(nullptr, st.ready[b], 0));
+        const int b = (g + st.half0) & 1; ck(cudaStreamWaitEvent(nullptr, st.ready[b], 0));
         const Pass & ps = passes[pi++];
         if (ps.cap > 0 && std::any_of(st.idx_host + ps.at, st.idx_host + ps.at + ps.W, [](int x) { return x > 0; })) {
             Mat m[3];
@@ -271,16 +370,49 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         ck(cudaEventRecord(st.done[b], nullptr));
         if (g + 2 < groups) { stage_upload(st, cache, layer, g + 2); st.issued = g + 3; }
     }
+    // the routed experts the bank did not hold (experts read from the GGUF on demand): one more bank pass each, loaded once
+    // the pass before it has run (its slots are reused); each pass's rows are its own assignments of pf_ed
+    for (size_t k = 1; k < hot_passes.size(); ++k) {
+        ck(cudaDeviceSynchronize());
+        const int cap = cache.plan_slots(layer);
+        const auto slots = cache.prepare(layer, hot_passes[k]);
+        passes.clear(); total = 0; plan_pass(hot_passes[k], slots, cap);
+        if (st.idx_cap < total) { if (st.idx_host) ck(cudaFreeHost(st.idx_host)); st.idx_cap = std::max(total, size_t(4) << 20);
+                                  ck(cudaMallocHost(reinterpret_cast<void **>(&st.idx_host), st.idx_cap * 4)); }
+        {   std::vector<tqllm::PassSlots> ps; for (const auto & p : passes) ps.push_back({p.W, p.cap, p.at, p.slot_of.data()});
+            tqllm::fill_pass_lists(ids, A, E, ps, st.idx_host); }
+        grow(pf_idx, total);
+        ck(cudaMemcpyAsync(pf_idx->p, st.idx_host, total * 4, cudaMemcpyHostToDevice, nullptr));
+        const Mat m[3] = {cache.bank_mat(layer, 0), cache.bank_mat(layer, 1), cache.bank_mat(layer, 2)};
+        run_pass(m, passes[0]);
+    }
+    if (temp_bank) { ck(cudaDeviceSynchronize()); cache.release_bank(layer); }
     lmark(2);
     // queue the next layer's first groups now: they land while this layer finishes and the next one's dense part runs
-    if (next >= 0 && stage_early(next)) stage_begin(st, cache, next); else st.layer = -1;
+    if (pf_hold_next) {}  // step_outer: the next chunk of this layer reads the same staged experts
+    else if (next >= 0 && stage_early(next)) stage_begin(st, cache, next); else st.layer = -1;
     // combine and the hyper-connection update per sub-chunk (rows of `wide` replaced)
+    // --ablate: the FFN output loses coef[t] * dir in the combine (fn_ablate.hpp; coef from the same FFN rows)
+    const auto & ab = tqllm::flashnext::ablation();
+    const float * adir = ab.ffn(layer) ? ab.dir(layer) : nullptr;
     for (int d = 0; d < n; d += sub) {
         const int nd = std::min(sub, n - d); ArenaMark scratch;
+        std::unique_ptr<Device<float>> coef;
+        if (adir) {
+            coef = std::make_unique<Device<float>>(size_t(nd));
+            tqllm_cuda::fn_ablate_moe_coef(pf_ed->p + size_t(d) * K * h, pf_weights->p + size_t(d) * K, pf_sd->p + size_t(d) * h, pf_sw->p + d,
+                                           adir, ab.wf[size_t(layer)], coef->p, h, K, nd, nullptr);
+        }
         if (wide_b) tqllm_cuda::fn_moe_hc_combine(pf_ed->p + size_t(d) * K * h, pf_weights->p + size_t(d) * K, pf_sd->p + size_t(d) * h, pf_sw->p + d,
-                                                  pf_inject->p + size_t(d) * c.hc, wide_b + size_t(d) * width, h, K, c.hc, nd, nullptr);
+                                                  pf_inject->p + size_t(d) * c.hc, wide_b + size_t(d) * width, h, K, c.hc, nd, nullptr,
+                                                  adir, coef ? coef->p : nullptr);
         else tqllm_cuda::fn_moe_hc_combine(pf_ed->p + size_t(d) * K * h, pf_weights->p + size_t(d) * K, pf_sd->p + size_t(d) * h, pf_sw->p + d,
-                                           pf_inject->p + size_t(d) * c.hc, wide + size_t(d) * width, h, K, c.hc, nd, nullptr);
+                                           pf_inject->p + size_t(d) * c.hc, wide + size_t(d) * width, h, K, c.hc, nd, nullptr,
+                                           adir, coef ? coef->p : nullptr);
+        if (ab.stream(layer)) {  // --ablate stream weight over every stream of these rows
+            if (wide_b) tqllm_cuda::fn_ablate_rows(wide_b + size_t(d) * width, ab.sdir(layer), ab.ws[size_t(layer)], h, nd * c.hc, nullptr, ab.sdir_count());
+            else tqllm_cuda::fn_ablate_rows(wide + size_t(d) * width, ab.sdir(layer), ab.ws[size_t(layer)], h, nd * c.hc, nullptr, ab.sdir_count());
+        }
     }
     if (kPrefillLog) { lmark(3); if (lt[3] > 0)
         std::fprintf(stderr, "tqllm: prefill layer %d n %d %.0f ms: dense %.0f, routing + plan %.0f, experts %.0f, combine %.0f\n",

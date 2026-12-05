@@ -11,6 +11,10 @@ flags:
     kind: user
     default: "-"
     doc: "N: prefill chunk rows for tqmlx-dflash (>= 128; 2048 is the measured best)"
+  - name: TQLLM_VK_DEVICE
+    kind: user
+    default: "-"
+    doc: "N: Vulkan builds use physical device N (vulkaninfo order) instead of the first discrete GPU"
   - name: TQLLM_DEBUG
     kind: debug
     default: "off"
@@ -249,6 +253,7 @@ flags:
     default: "0"
     doc: "1 / 2: int8 activations for the layer-major expert GEMMs (per-32 / per-token scales)"
   - name: TQFN_TAIL_SKIP
-    kind: user
+    kind: retired
     default: "-"
-    doc: "R: in decode, skip non-resident experts ranked R-th or lower for every token of a call (approximate)"
+    doc: "removed"
+    replaced_by: "--exact off (tail skip at rank 8)"

@@ -1,13 +1,22 @@
 #pragma once
 #include "weight_format.hpp"
 #include "gguf_mapped.hpp"
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <future>
 #include <memory>
+#include <cstdio>
 #include <vector>
 
 namespace tqllm {
+
+// drip_refill's experts per queued layer per call: the budget split over the layers, at least one. Size_t throughout: the
+// drain (a budget of SIZE_MAX / 4) truncated to an int quota of 0 at the 32K prompt's 8 layers x 1.9 MB, so rank 0 issued
+// none of its 3632 queued experts before the first token and dripped them into decode instead.
+inline size_t drip_quota(size_t budget, size_t per_layer, size_t layers) {
+    return per_layer && layers ? std::max<size_t>(1, budget / (per_layer * layers)) : 0;
+}
 
 struct ExpertCacheStats {
     uint64_t hits = 0, misses = 0, evictions = 0, transfer_bytes = 0;
@@ -21,6 +30,13 @@ struct ExpertCacheStats {
     // prefetched experts evicted before any use
     uint64_t refetch = 0, refetch_soon = 0, refetch_bytes = 0, pf_evicted_unused = 0;
     uint64_t miss_copies = 0, miss_copy_bytes = 0, pf_copy_bytes = 0;  // H2D DMAs of demand misses (pieces), prefetch bytes
+    uint64_t zero_copy_items = 0;  // miss pieces read from pinned host memory by kernels (zero-copy)
+    // TQueue link (PCIe GPUs): guesses queued / copied into the park / dropped before their copy started / turned into a
+    // demand while queued (one copy) / demanded while their copy was on the link (shared); parked experts picked up by a
+    // layer (of those after their layer had passed once); guesses the park had no space for; the most guess copies a
+    // demand batch was ever issued behind
+    uint64_t pf_queued = 0, pf_started = 0, pf_expired = 0, pf_promoted = 0, pf_shared = 0, pickups = 0, late_pickups = 0, pf_refused = 0;
+    uint64_t demand_behind_max = 0;
 };
 
 // One stream owns preparation and projections. Views are valid until the next prepare/clear.
@@ -51,6 +67,10 @@ struct ExpertPayload {
     bool row_layout = false;  // data already matches the bank, without an auxiliary plane
 };
 // Per-layer stacked banks retain their native quantized layout. The byte budget includes loader staging.
+// Prints every expert cache's last link entries (queued / started / done / demand / pickup, with addresses) to stderr,
+// once per process: call it on the first GPU error, which usually surfaces far from the copy that caused it.
+void dump_expert_links(const char * why);
+class HostExpertTier;
 class MixedExpertCache {
     struct State;
     std::unique_ptr<State> state_;
@@ -72,23 +92,45 @@ public:
     using Prepacked = std::function<const char *(int layer, int expert)>;
     // registered: the blocks live in page-locked (cudaHostRegister) memory and are DMA-ed directly, no staging copy.
     void set_prepacked(Prepacked, bool registered = false);
+    // experts read from the GGUF on demand: misses come out of (and evicted experts go back to) a pinned host RAM tier
+    void set_host_tier(HostExpertTier * tier);
+    HostExpertTier * host_tier() const;
+    // copies on another stream read tier blocks up to `done`: the tier reuses a block only after it (prefill staging)
+    void tier_after(cudaEvent_t done);
+    // `other` reads tier blocks next: it waits for the miss stream's copies so far (an evicted expert's device-to-host copy)
+    void tier_before(cudaStream_t other);
     // Speculative upload of a later layer's likely experts on a copy stream (registered prepacked source only).
     // Slots are claimed immediately; the next prepare() of that layer waits for the copies on its own stream.
     void prefetch(int layer, const std::vector<int> & expert_ids, cudaStream_t copy_stream);
     // ids from this index on (in the next prefetch calls) are admitted only over stale or rarely used victims (TQFN_PF_RANKED)
     void set_prefetch_strict(int from);
+    // guess copies on the link at once (default kGuessLinkDepth, expert_prediction.hpp); tests pin it
+    void set_guess_link_depth(int depth);
     // Same, for the layer about to run: the copies wait only for the bank's last release (its previous use), not for
     // work enqueued since, so they overlap the layer's attention. Returns false when the bank cannot take it yet.
     bool prefetch_released(int layer, const std::vector<int> & expert_ids, cudaStream_t copy_stream);
+    // A bank lent to a prompt and rebuilt with few of the experts it held: the rest wait in a refill queue (most used
+    // first) and drip_refill loads them into the bank's empty slots, never over a held expert, from the registered
+    // prepacked pack on its own low-priority stream: at most `budget` bytes per call, one expert per layer in turn, and
+    // nothing while the previous call's copies still fly. A bank's next prepare waits for its copies. Returns the experts
+    // issued. release_bank / clear drop a layer's queue.
+    void queue_refill(int layer, const std::vector<int> & expert_ids);
+    int drip_refill(size_t budget);
+    bool refill_queued() const;
+    bool can_drip_refill() const;
     // Split mode: misses upload on their own stream; the compute stream waits only in wait_misses(), so routed
     // experts that hit (last_missed() == 0 per assignment of the last prepare) can run while misses land.
     void set_miss_stream(cudaStream_t);
+    // A sequence's stream that ends: unbinds only when `mine` is the stream bound last (np > 1: another sequence's
+    // binding stays, so its misses keep the copy engine)
+    void release_miss_stream(cudaStream_t mine);
     void set_staged_misses(bool enabled);
     bool split() const;
     const std::vector<uint8_t> & last_missed() const;
     void wait_misses();
     uint64_t prefetched() const;
     uint64_t prefetch_used() const;  // prefetched slots a later prepare actually hit
+    void dump_link(std::FILE * out, const char * why) const;  // the link's last entries (TQTrace)
     Mat gate() const;
     Mat up() const;
     Mat down() const;
@@ -100,6 +142,8 @@ public:
     // banks exist and imported back before the host path is used again.
     struct BankLayout {
         char * dst[6] = {}; size_t piece[6] = {}; const char * src0 = nullptr; size_t block = 0;  // gate/up/down data+aux
+        bool host_tier = false;  // the experts stream from a host tier (per-expert blocks, stage_source) instead of src0
+        bool streamable() const { return src0 || host_tier; }
     };
     struct BankState { std::vector<int> ids; std::vector<uint64_t> ages; std::vector<uint64_t> freq; };
     int slots() const;           // the largest layer's slots
@@ -115,8 +159,13 @@ public:
     int grow_into(size_t keep_free, int max_slots);
     size_t device_staging_bytes() const;  // device staging held (only an unregistered prepacked pack needs it)
     int plan_slots(int layer);  // the slots the layer's next bank gets (sized to the free memory when it has none)
+    // the layer's next bank (it has none) gets `slots` (at most its target) instead of a share of the free memory: a
+    // prefill's temporary bank in memory its plan counted on (experts read from the GGUF on demand). Returns the slots.
+    int plan_slots_at_most(int layer, int slots);
+    // rebuilds banks below their target at the target, same experts (copied on the device), while free memory holds it
+    // (+ keep_free); the targets first go back to set_layer_tiers' plan (shrink_to_free lowers them for one request)
     int regrow(size_t keep_free);
-    int shrink_to_free(size_t need, int floor_slots);  // gives back slots (largest banks first, never below floor_slots) until need bytes are free; banks rebuilt with their most-used experts  // rebuilds banks below their target at the target, same experts, while free memory holds it (+ keep_free)
+    int shrink_to_free(size_t need, int floor_slots);  // gives back slots (largest banks first, never below floor_slots) until need bytes are free; banks rebuilt with their most-used experts
     int experts() const; int layers() const;
     bool bank_ready(int layer) const;
     bool has_layout(int layer) const;  // a bank existed once: bank_layout / bank_mat answer without one (no device pointers)

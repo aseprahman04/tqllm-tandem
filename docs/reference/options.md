@@ -14,13 +14,15 @@ Docker variables: `MODEL_FILE`, `TOKENIZER_FILE`, `DRAFT_MODEL_FILE`, `DRAFT_VOC
 
 | Option | Default | What it does |
 |---|---|---|
-| `--model FILE` / `--model-dir DIR` | | the GGUF (or a safetensors directory) to serve |
+| `--model FILE` / `--model-dir DIR` | | the GGUF (or a safetensors directory) to serve; Inkling-2-Mini also from llama.cpp `inkling2_loop` GGUFs ([inkling2.md](../models/inkling2.md)) |
 | `--tokenizer FILE` | the GGUF itself | only for safetensors or a deliberate override |
 | `--host IPv4`, `--port N` | 127.0.0.1, 8086 | where the API listens |
 | `--context N` | 2048 | context per server, split evenly across `--np` slots; the memory fit may lower it |
 | `--max-tokens N` | 16384 | default output cap per request (also the cap for requests that ask for more; thinking counts against it) |
 | `--np N` | 1 | requests served at once (batched verify); `GET`/`POST /admin/slots` reads or changes the live limit |
 | `--peer URL` | none | repeatable, needs `--np` > 1: other tqserve boxes serving the same model; each chat request goes to the box expected to answer first (free slots, cached prompt prefix, measured rates; `POST /admin/route`), so N boxes serve as one endpoint |
+| `--state-listen HOST:PORT` | off | needs `--np` > 1 and `--prompt-cache on`: an internal listener on the box-to-box link address (never the API port) that lends this box's kept conversation states to its peers (`POST /v1/state/fetch`, `/v1/state/ack`); with it the `--peer` router balances follow-up turns by load and the box that takes one fetches the conversation's state instead of prefilling it again, when the transfer prices below the prefill (logged with the numbers) |
+| `--state-peer HOST:PORT` | none | repeatable: the other boxes' `--state-listen` addresses; a box fetches states only from these |
 | `--name NAME`, `--system TEXT` | | model name in the API; a default system prompt |
 | `--api-key KEY` / `--api-key-file FILE` | | require a bearer key |
 | `--mmproj FILE [--image-min-tokens N] [--image-max-tokens N]` | 8, 4096 | vision projector for image input |
@@ -47,11 +49,14 @@ Long forms of short options: `-ctk` / `--cache-type-k`, `-ctv` / `--cache-type-v
 | `--moe-cache-mb C\|auto` | auto | VRAM cache of recently used host experts |
 | `--hot-map FILE` | none | MiniMax: routing counts; the busiest experts are preloaded, the rest stay on disk |
 | `--plugin PATH` | none | load a weight-format plugin (repeatable, CUDA builds): new GGUF types or kernel patches; each must pass the format contract at load ([plugins](../guides/plugins.md)) |
-| `--tp-rank R --tp-peer IP [--tp-port P]` | single box, port 29600 | MiniMax over two linked boxes (rank 0 serves; rank 1 runs `glm-gpu MODEL --tokens 1 --tp-rank 1 ...`) |
+| `--tp-rank R [--tp-world N] --tp-peer IP [--tp-port P]` | single box; 2 ranks; port 29600 | one process per GPU: this process's rank, the number of ranks (2 when only `--tp-rank` is given), rank 0's address (every other rank connects to it). MiniMax: two linked boxes (rank 1 runs `glm-gpu MODEL --tokens 1 --tp-rank 1 ...`) |
+| `--split layer [--split-at A,B,...]` | off; layers by each GPU's free memory | one model over N GPUs (one PC or several boxes), one `tqserve` per GPU (`--tp-rank 0` serves, the others `--tp-rank R --tp-world N --tp-peer ADDR` follow); same output as one GPU; `--split-at` gives the first layer of rank 1, 2, ... by hand. Dense Qwen3.5 / 3.6 / 3.8 GGUFs and Flash-Next; see docs/guides/multi-gpu.md. Flash-Next, one sequence: without `--prefill-chunk` the prompt chunk is sized for the ranks' pipeline (about sqrt(tokens / 2000) chunks, 4K to 16K rows), and expert banks lent to the prefill refill in the background during decode |
+| `--split experts` | off | Flash-Next (`.tqfn`, every expert resident) over two linked boxes: `--tp-rank 0` and `--tp-rank 1 --tp-peer ADDR` both serve users (e.g. behind `--peer`); while rank 1 has no request of its own it computes the experts e % 2 == 1 of rank 0's decode steps (NCCL; build with `-DTQLLM_NCCL_DIR`). Same output as one box |
 | `--yarn-orig-ctx N` `--yarn-ext-factor F` `--yarn-attn-factor F` `--yarn-beta-fast F` `--yarn-beta-slow F` | model metadata | YaRN context extension, llama.cpp meanings (with `--rope-scaling yarn`) |
 | Flash-Next prefill: `--prefill-chunk N` `--prefill-sub N` `--prefill-stage N` | 16384, 2048, 192 | rows per prefill chunk, per sub-batch, and per expert stage |
 | Flash-Next: `--prefill-reserve-mb N` `--prefill-arena-mb N` `--dense-cache-mb N` | 1000, 3800, 600 | GPU memory kept free during prefill, the prefill arena, the dense-weight cache |
 | Flash-Next: `--prefill-borrow auto\|all\|N` | auto | expert banks the prefill may borrow (all, or N of them) for its arena |
+| Flash-Next: `--ablate FILE` | off | directional ablation: per block, project the TQAB file's unit directions out of the residual computation at run time ([below](#directional-ablation-flash-next)); with `--split layer` every rank takes the same file |
 
 Environment variables (`TQLLM_*`, `TQFN_*`) are listed with their defaults and status in [FLAGS.md](../FLAGS.md).
 
@@ -60,7 +65,27 @@ Environment variables (`TQLLM_*`, `TQFN_*`) are listed with their defaults and s
 `--exact on` (default) runs every step at the reference precision: FP16 / BF16 activations and KV, no int8 / FP8 GEMMs,
 no CPU-served experts. Greedy output is then the same from build to build. `--exact off` lets each engine use its
 measured approximations (the middle column below): faster, with a small, measured change in the output. Published speed
-numbers say which one they ran.
+numbers say which one they ran. With the prompt cache (on by default for Flash-Next where memory fits) a chat prompt's
+prefill is split at every message start from position 1024 (turn chunks), on a cold read too, so a long multi-message
+prompt's reply can differ in the last digits from the same prompt with `--prompt-cache off`; with the cache on, a resumed
+turn gives the same text as a cold read of the same prompt. Chats whose last message starts before position 1024 read
+exactly as with the cache off. `--prompt-cache off` reads every prompt afresh.
+
+Flash-Next with `--exact off` gives the same text for the same request on every run (1.9.0). It prefills with fp16
+accumulation and skips each token's weakest routed experts from a fixed rank: rank 10 with `--split layer` (KLD vs exact
+0.025, GSM8K-200 0.985 vs 0.980), rank 8 on one card, where skipping also saves expert copies (KLD 0.066; the rule
+before 1.9.0 skipped only experts not on the card, KLD 0.022, but its text then depended on what the card held).
+
+`--expert-kernels auto|tensor|warp` (Inkling-2-Mini on CUDA, default auto) picks the routed-expert kernels. The two
+families round differently, so they give different greedy text; auto picks by a fixed rule (tensor cores when the format
+has them and at least 104 of every layer's 128 experts fit on the card, else the warp kernels, which are faster when most
+experts stream over the bus), never by a timing, so the same launch gives the same text on every start. `/health`
+("kernels") and the startup log say what ran. Set it to compare the two on one build.
+
+`--dense-bits 8|4` (with `--exact off`, default 8) picks the precision of the dense projections and the LM head where an
+engine quantizes them (Inkling-2-Mini on Metal: attention q / k / v / output / gate and the head, group 64). 8 keeps
+greedy tokens on the BF16 head; 4 also takes them from the 4-bit head (the precision of MTPLX's Bare-Speed pack):
+faster decode, larger KLD. Each published number names the setting.
 
 If memory forces a smaller KV cache with `--exact on`, the server says so on stderr and in `/health`
 ("exact on: ..."). An approximation asked for explicitly with `--exact on` (the last column) is a conflict: the server
@@ -70,15 +95,29 @@ prints one `WARN --exact on with ...` line per option, runs the asked option, an
 | Engine | What `--exact off` changes | `--exact on`, and its conflicts |
 |---|---|---|
 | Qwen3.8 27B, CUDA | int8 prefill GEMMs on RTX 30 / 40 / 50, FP8 on GB10 | FP16 prefill; conflicts: `--prefill-int8 on`, `--prefill-fp8 on`, a lossy `-ctk` / `-ctv` / `--kv` |
-| Flash-Next (.tqfn), CUDA | the CPU miss pool on small cards (`TQFN_CPU_MISS`; route-tail skip `TQFN_TAIL_SKIP` stays opt-in) | no CPU miss pool; conflicts: `TQFN_CPU_MISS`, `TQFN_TAIL_SKIP`, `TQFN_PREFILL_INT8`, `TQFN_DENSE_INT8` |
+| Flash-Next (.tqfn), CUDA | the CPU miss pool (`TQFN_CPU_MISS`) and route-tail skip: each token's experts of rank 8 and lower (one card) or rank 10 (`--split layer`) get weight 0 in decode / verify blocks (per token, resident or not: the text is deterministic and independent of the draft count), and prefill blocks of 256+ rows accumulate the dense FP16 GEMMs in fp16 | no CPU miss pool, no tail skip; conflicts: `TQFN_CPU_MISS`, `TQFN_PREFILL_INT8`, `TQFN_DENSE_INT8` |
 | Qwen3.8 27B, Metal | int8 KV from 32K keys, int8-query verify attention (KL 0.003-0.010 vs `--exact on` at 32K-128K) | BF16 KV while it fits; when memory forces int8 KV (one `WARN`), the int8-query attention, whose rows equal their single-row calls bit for bit, so greedy spec output still equals plain decoding |
 | MiniMax, GLM | (their only path) | no exact path yet: they run their approximate path with a WARN |
 
-QSA sparse attention (Metal, Qwen3.8 27B): a model file that carries QSA indexers (the 16 of higa2515/Qwen3.8-27B-QSA-BF16,
-added with `tools/qsa_indexer_gguf.py` + `tools/gguf_add.py`) makes each decode step past `--qsa-from N` keys (default
-the file's `qsa.sparse_from`, else 49152) attend the 2,048 keys its indexer picks plus the recent keys, instead of the whole
-cache. `--qsa-from off` keeps every step dense. QSA changes the text, but under `--exact on` spec output still equals the
-same file's plain decoding. Files without indexers ignore the option.
+QSA sparse attention (Qwen3.8 27B, Metal and CUDA): a model file that carries QSA indexers (the 16 of
+higa2515/Qwen3.8-27B-QSA-BF16, added with `tools/qsa_indexer_gguf.py` + `tools/gguf_add.py`) can make each decode step
+past `--qsa-from N` keys attend the 2,048 keys its indexer picks plus the recent keys, instead of the whole cache.
+On Metal it is on for such files (default N: the file's `qsa.sparse_from`, else 49152; `--qsa-from off` keeps every step
+dense). On CUDA it is an approximate path and therefore off unless `--qsa-from N` is given (for example 49152); it needs
+one slot (`--np 1`) and a KV format with QSA rows (bf16, tq3, q8, q4 and the tcq codecs, any K/V pair of them, all on
+the GPU); with more slots, the turbo KV formats, a staged host KV tail, `--kv-compact` or `--split layer` attention
+stays dense and the start-up log says why. QSA changes the text, but spec output still equals
+the same file's plain decoding. Files without indexers ignore the option. Prefill is dense on both backends.
+Measured on an RTX 3090 with QSA on (Qwen3.8-27B-TQ_L-QSA, `--context 140000`, native MTP drafts, source-code prompts): decode 51 tok/s
+at 63K / 79K / 93K prompt tokens against 40-42 / 39 / 39 dense (BF16 KV, all on the GPU). At 128K the BF16 cache no
+longer fits: QSA 44 with a host KV tail, against 12 for dense BF16 with the same host spill and 37 for dense with a
+compact KV (q4/tcq2) that fits; a passphrase at 10 / 50 / 90 % of 63K / 93K / 128K prompts is recalled 9 of 9 times, as with dense
+attention. The indexers are a pilot (trained at 16K): teacher forced against dense attention on the same file, the top
+token agrees at 86 % / 90 % / 98 % of the last 2,048 positions of 66K / 96K / 120K chunks (mean KLD 0.73 / 0.87 / 0.05,
+median 0.018 / 0.002 / 0.0004; perplexity +5 % / +17 % / +2 %), which is why CUDA keeps it opt-in; with `--exact on` the
+start-up log carries one WARN when it is on.
+The indexer state takes about 0.4 GB of device memory at a 140K context: on a 24 GB card that moves 4,096 more KV
+positions to host memory, and time to first token at 128K rises from 134 s to 161 s (shorter prompts: unchanged).
 
 ### Reasoning and chat template
 
@@ -103,15 +142,37 @@ same file's plain decoding. Files without indexers ignore the option.
 | `--draft-window N` | GGUF value | drafter attention window over the context (0 = whole context) |
 | `--lookup L [--lookup-first K]` | off | prompt-lookup drafts (copies of earlier text) next to the tree; shares the verify budget |
 
+### Runtime LoRA adapters
+
+llama.cpp names and request field. Qwen3.5 / Qwen3.8 dense GGUF models (the verify path: any registered weight format,
+plain or rotated basis). Adapted matrices so far: `attn_output`, `ssm_out`, `ffn_down` (abliteration adapters, e.g. Heretic's
+o_proj / out_proj / down_proj exports); convert a PEFT adapter with llama.cpp's `convert_lora_to_gguf.py --outtype f32`.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--lora FILE` | | load a LoRA adapter (repeatable; ids 0, 1, ... in order); y = W x + scale x alpha / rank x B (A x), the base weights unchanged |
+| `--lora-scaled FILE S` | | the same with its own start scale S |
+| `--lora-scale S` | 1 | start scale of the `--lora` adapters |
+| `--lora-init-without-apply` | off | load the adapters at scale 0: requests without `"lora"` run the base model (bit-identical to serving without `--lora`) |
+
+A request sets the scales for itself with `"lora": [{"id": 0, "scale": 1.0}]` (OpenAI body field, llama.cpp-compatible;
+adapters it does not list run at 0). `GET /lora-adapters` lists the adapters and their current default scales;
+`POST /lora-adapters` with `[{"id": 0, "scale": 0.5}]` changes the defaults for requests without the field. Each slot
+(`--np`) runs its own request's scales; a slot's kept prompt state is reused only by a request with the same scales.
+Changing a scale needs no graph recapture (the kernels read it from device memory); scale 0 skips the adapter kernels.
+
 ### KV cache and long context (TqCache)
 
 | Option | Default | What it does |
 |---|---|---|
 | `--kv FORMAT` / `-ctk K -ctv V` | bf16 | KV cache format; `--list-kv` lists them (tq3 = 3-bit, trellis tcq3 / tcq2, q8, q4, splits) |
 | `--kv-host N` | memory fit | KV positions kept in system RAM (exact); by default the fit moves only what does not fit on the GPU |
+| `--embed-host on\|off` | memory fit | token embeddings in system RAM (exact): a token reads one row over PCIe. With `--head-host on` on an RTX 3090, Qwen3.8-27B IQ4_XS: 1.98 GB less VRAM, decode 141.7 -> 141.2 tok/s and prefill 2005 / 1869 -> 1995 / 1905 tok/s (8K / 33K) with a DFlash2 drafter, greedy replies identical |
+| `--head-host on\|off` | memory fit | the int8 LM head in system RAM (exact): the 4-bit first pass stays on the GPU and only the re-scored rows cross PCIe (see `--embed-host` for measurements) |
 | `--kv-stage on\|off` | on | stream the RAM part back to the GPU layer by layer while decoding |
 | `--kv-compact R [--kv-compact-at idle\|turn]` | off, idle | compress old KV R-fold (not exact; one slot, tq3 or trellis KV) |
-| `--prompt-cache on\|off` | off | keep the previous turn's KV so a follow-up does not re-read the document (one slot; on with `--kv-compact`) |
+| `--prompt-cache on\|off` | Flash-Next: on where memory fits (discrete cards: on; unified memory: when every slot's kept conversation leaves 20 GB available; the start-up log says which); other engines: off | each slot keeps its conversation's KV so a follow-up does not re-read the document; replies are the same as with it off (on with `--kv-compact`). Mac (Metal): a follow-up turn resumes where the previous prompt ended even when the client drops the reasoning, and the server prefills the returned answer while idle, so a follow-up starts in about 0.3-0.4 s at 24-34K tokens; the kept conversation holds about 3-5 GB (34-51K tokens). Flash-Next does the same (turn chunks, idle prefill of the returned answer): a short follow-up starts in 0.2-0.3 s at 30-110K tokens (RTX 3090). Replies equal a cold prefill of the same prompt with the cache on; they can differ in the last digits from runs with it off (other prefill chunks). Off: the prompt is prefilled as one stream (faster for a chat that arrives with a long history of short messages) |
+| `--prompt-park N` | from memory (a quarter of RAM on unified memory, up to 16 GB otherwise) | with `--prompt-cache on` and several slots: up to N conversations' kept states wait in host memory when their slot serves someone else, so their next turn still resumes; 0 = off |
 | `--kv-store flat` | flat | KV storage policy (only flat is served today) |
 | `--rope-scaling none\|linear\|yarn --rope-scale F [--yarn-orig-ctx N]` | none | context past the trained length (llama.cpp names) |
 
@@ -126,12 +187,13 @@ same file's plain decoding. Files without indexers ignore the option.
 | `--gemm-rows N` | 0 (fit) | prefill FP16 weight blocks of N rows (less VRAM); the memory fit picks 2048 when needed and says so |
 | `--mtp` | off | draft with the model's own MTP (nextn) head instead of `-md` (text-only, greedy, `--np 1`; default depth 4, `--draft-max N`) |
 | `--draft-retrieve N` | 0 (off) | with `-md`: N far chunks of 16 positions in the drafter window; long prompts get faster (32: +8-12 % at 31K-51K on a 3090) but the drafter keeps K/V for the whole context (~20 KB / token: 1.25 GiB at 64K, 3.9 GiB at 200K), so turn it on when memory allows |
-| `--slot-reserve MiB` | 128 | free memory per parallel slot after loading; an `--np` that does not fit is refused at startup with the largest that does |
+| `--slot-reserve MiB` | 128 with a drafter (`-md`, `--mtp`), else 32 | free memory per parallel slot after loading; an `--np` that does not fit is refused at startup with the largest that does |
 | `--graph-cache N` | 256 | captured CUDA graphs kept (~12 MB each); least recently used are evicted, also when free memory runs low |
 | `--graph-keep-mb MiB` | 384 (0 under WSL) | a graph miss also evicts while less than this is free on the device; lower it when the card is full by design (e.g. a drafter plus a long KV pool) so the cache keeps its graphs instead of re-capturing every step |
 | `-ub N` | automatic | prefill chunk (ubatch) size |
+| `--gdn-state f32\|f16` | f32 | storage of the Gated DeltaNet recurrent state (Qwen3.5 / 3.8). f16 halves it (Qwen3.8-27B: 96 MiB less VRAM per slot) and rounds the state to FP16 after every token while the math stays FP32, so speculative decoding still gives the tokens of plain decoding; not exact against f32 (RTX 3090, Qwen3.8-27B-TQT, WikiText-2 8 x 2048 vs BF16: KLD 0.013443 -> 0.013861, same top 95.60 -> 95.52 %; 5-code needle 5/5 at 109K and 140K tokens both ways) |
 | `--prefill-fp8 on\|off` | off | FP8 prefill GEMMs (sm_89+): about +40 % prefill on GB10 but KLD ~0.01 vs FP16 prefill, so opt-in; slower on 16 GB cards |
-| `--prefill-int8 on\|off` | on for RTX 30 / 40 / 50 | int8 prefill GEMMs (RTX 50: +11-13 % prefill on a 5060 Ti; RTX 40 by analogy) |
+| `--prefill-int8 on\|off` | on for RTX 30 / 40 / 50 | int8 prefill GEMMs (RTX 50: +11-13 % prefill on a 5060 Ti; RTX 40 by analogy). IQ4_XS GGUF weights go straight to int8; plain-basis weights (llama.cpp GGUFs) get SmoothQuant column scales, which keep the KLD at the FP16 prefill's (RTX 3090, Qwen3.8-27B IQ4_XS: prefill +20-25 % over FP16, +5-7 % over int8 before) |
 
 ### Memory fit: what it does and how to override it
 
@@ -162,6 +224,61 @@ prefill FP16 weight blocks of 2048 rows (choose yourself with --kv, -ub, --gemm-
 | `--list-kv`, `--list-flags` | KV formats; every environment flag with its status |
 | `TQLLM_DEBUG=key,...` | memlog, profile, steps, stageprof, matvec, tune, prefill, draft, tree_chain, sample_chain, tf_dump:FILE, fakeq_k:N, fakeq_v:N |
 | `TQLLM_MATVEC_RULE=BITS:KERNEL[:PF],...` | override the decode matvec kernel per format (e.g. `3:legacy:0`) |
+
+## Directional ablation (Flash-Next)
+
+`--ablate FILE` projects user-supplied unit directions out of Flash-Next's residual computation at run time, per
+block, with per-block weights: activation steering by orthogonal projection, as in directional ablation, a known
+interpretability technique (Arditi et al. 2024, [arXiv 2406.11717](https://arxiv.org/abs/2406.11717)). The weight files
+stay as they are; one server can run with or without a file. For block `l` with direction `r` (unit length) and
+weights `w`:
+
+| Weight | Applied to | Operation |
+|---|---|---|
+| `w_attn` | the attention / GDN output `a` | `a -= w_attn (a . r) r` |
+| `w_ffn` | the FFN output `f` (routed + shared experts) | `f -= w_ffn (f . r) r` |
+| `w_stream` | every hyper-connection stream `x_s` of the block's updated residual | `x_s -= w_stream sum_k (x_s . d_k) d_k` |
+
+The stream projection uses `d_1 = r`, or (version 3) up to four orthonormal directions of its own. It runs in decode,
+verify, the layer-major prefill and the MTP block. Without the option nothing is allocated and no kernel runs: the
+output is bit-identical to a build without the feature. A file whose weights are all zero is the same as no file. The
+server prints `tqllm: directional ablation from FILE (TQAB vN): ...` with the number of blocks each weight reaches.
+
+**TQAB file** (little endian):
+
+| Field | Type |
+|---|---|
+| magic | `"TQAB"` |
+| version | int32: 1 (attention + FFN), 2 (+ stream weight), 3 (+ stream directions) |
+| hidden | int32, must equal the model's hidden size (Qwen3.8 Flash-Next: 2560) |
+| entries | int32, 1 .. layers + 1: entry `i < layers` is trunk layer `i`, entry `layers` the MTP block |
+| k | int32, version 3 only: stream directions per entry (1 .. 4) |
+| per entry | float `w_attn`, float `w_ffn`, [v2+: float `w_stream`], float `dir[hidden]`, [v3: float `sdir[k][hidden]`] |
+
+Entries after the file's last one have weight 0. A file with another hidden size, too many entries, a bad `k`, a short
+body or trailing bytes is refused at load.
+
+**Computing directions.** `TQLLM_DEBUG=resdump:FILE` makes every prompt chunk write the wide residual of its last
+position after the embedding and after every trunk layer: int32 `n`, `position`, `rows` (layers + 1), `width`
+(streams x hidden), then `rows x width` floats. The first token's logits go to `FILE.logits` (float32, vocabulary
+size). One request per prompt with `max_tokens 1` gives one residual per layer and prompt; a direction per layer is,
+for example, the normalised difference of the mean residual (averaged over the streams) between two prompt sets that
+differ in the property to remove, and the logits give a first-token KL to a reference run when choosing the weights.
+Use prompts shorter than one prefill chunk (one step per prompt), one sequence (`--np 1`) and one GPU. A minimal
+writer:
+
+```python
+import struct, numpy as np
+def write_tqab(path, w_attn, w_ffn, dirs, w_stream=None):  # dirs [entries][hidden], unit rows
+    ver = 1 if w_stream is None else 2
+    with open(path, "wb") as f:
+        f.write(b"TQAB" + struct.pack("<3i", ver, dirs.shape[1], dirs.shape[0]))
+        for i in range(dirs.shape[0]):
+            w = [w_attn[i], w_ffn[i]] + ([] if w_stream is None else [w_stream[i]])
+            f.write(struct.pack(f"<{len(w)}f", *w) + dirs[i].astype("<f4").tobytes())
+```
+
+The file is read once when the server starts; restart it to change the file.
 
 ## Request sampling numbers
 

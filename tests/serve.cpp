@@ -144,6 +144,31 @@ void test_jinja_images() {
         R"({"messages":[{"role":"system","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]},)"
         R"({"role":"user","content":"hi"}]})", 512, "", true, false, "xhigh", &stub);
     check(!bad.ok, "jinja path refuses images outside user messages");
+    {  // Inkling-2 (keep_high): the server default effort "high" with thinking on parses on the Jinja path
+        auto & so = tqserve::serve_options();
+        const bool kh = so.keep_high;
+        so.keep_high = true;
+        const auto ink = tqserve::parse_request(R"({"messages":[{"role":"user","content":"hi"}]})", 512, "", true, true, "high", &stub);
+        check(ink.ok, "keep_high: default effort high with thinking parses: " + ink.error);
+        const auto none = tqserve::parse_request(R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"})", 512, "", true, true, "high", &stub);
+        check(none.ok, "keep_high: the template's own level none parses: " + none.error);
+        {  // Inkling-2 tool calls: specials dropped, NAME{"name":"NAME","args":{...}} per call, prose before stays content
+            tqserve::DecodeResult d;
+            d.text = R"(Let me check.read_file{"name":"read_file","args":{"path":"a}b.txt"}}bash{"name":"bash","args":{"cmd":"ls -l"}})";
+            tqserve::extract_tool_calls(d);
+            check(d.tool_calls.size() == 2 && d.tool_calls[0].name == "read_file" && d.tool_calls[0].arguments == R"({"path":"a}b.txt"})" &&
+                  d.tool_calls[1].name == "bash" && d.tool_calls[1].arguments == R"({"cmd":"ls -l"})", "inkling tool calls parsed");
+            check(d.text == "Let me check." && d.finish_reason == "tool_calls", "inkling prose kept, finish tool_calls");
+            tqserve::DecodeResult e;  // no thinking message: the call landed in reasoning at the split
+            e.reasoning = R"(read{"name":"read","args":{"filePath":"/tmp/agent.md"}})";
+            tqserve::extract_tool_calls(e);
+            check(e.tool_calls.size() == 1 && e.tool_calls[0].name == "read" && e.reasoning.empty(), "inkling call without thinking parsed");
+        }
+        so.keep_high = kh;
+    }
+    // an untrusted body nested deeper than the parser's limit is a request error, not a stack overflow
+    const auto deep = tqserve::parse_request("{\"messages\":" + std::string(200000, '[') + std::string(200000, ']') + "}", 512, "", true);
+    check(!deep.ok && deep.error.find("nesting") != std::string::npos, "deeply nested chat body refused (" + deep.error + ")");
 }
 
 // Jinja path: the template must receive the resolved reasoning effort. A request that sets none gets the server's
@@ -329,7 +354,59 @@ void test_sampling_numbers() {
     check(c.ok && c.top_k == 0 && c.seed == 0, "nullable optional sampling fields");
 }
 
+// next_prompt_prefix: what the server expects the next request to begin with equals what a client then sends, for the
+// ways a reply comes back (content alone, with reasoning, cut inside its reasoning, a tool call, odd whitespace)
+void test_next_prompt_prefix() {
+    auto request = [](const std::string & body) { return tqserve::parse_request(body, 512, "", true, true); };
+    auto begins = [&](const std::string & what, const std::string & first, const tqserve::DecodeResult & reply, bool with_reasoning,
+                      const std::string & next) {
+        const auto prefix = tqserve::next_prompt_prefix(first, reply, with_reasoning, 512, "", true);
+        const auto r = request(next);
+        check(r.ok, what + ": the next request parses: " + r.error);
+        check(!prefix.empty() && prefix.size() > request(first).prompt_text.size() - 40, what + ": a prefix past the first prompt's history");
+        check(r.prompt_text.compare(0, prefix.size(), prefix) == 0, what + ": the next prompt begins with the predicted prefix");
+        check(prefix.size() >= 11 && prefix.compare(prefix.size() - 11, 11, "<|im_end|>\n") == 0, what + ": the prefix ends with the reply's message");
+        check(r.prompt_text.compare(prefix.size(), 12, "<|im_start|>") == 0, what + ": the next message starts right after it");
+    };
+    const std::string first = R"({"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Capital of France?"}]})";
+    const std::string head = R"({"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Capital of France?"},)";
+    tqserve::DecodeResult reply;
+    reply.text = "Paris."; reply.reasoning = "The user asks for a capital.";
+    begins("content alone", first, reply, false, head + R"({"role":"assistant","content":"Paris."},{"role":"user","content":"And Spain?"}]})");
+    begins("with reasoning", first, reply, true,
+           head + R"({"role":"assistant","content":"Paris.","reasoning_content":"The user asks for a capital."},{"role":"user","content":"And Spain?"}]})");
+    check(tqserve::next_prompt_prefix(first, reply, false, 512, "", true) != tqserve::next_prompt_prefix(first, reply, true, 512, "", true),
+          "returned reasoning changes the prefix");
+    check(!tqserve::returns_reasoning(first) &&
+          tqserve::returns_reasoning(head + R"({"role":"assistant","content":"Paris.","reasoning_content":"x"},{"role":"user","content":"y"}]})") &&
+          !tqserve::returns_reasoning(head + R"({"role":"assistant","content":"Paris."},{"role":"user","content":"y"}]})"),
+          "a client that returns reasoning is seen from its request");
+    tqserve::DecodeResult cut;  // the token limit fell inside the reasoning: no content
+    cut.reasoning = "Still thinking";
+    begins("cut inside the reasoning", first, cut, false, head + R"({"role":"assistant","content":""},{"role":"user","content":"Go on."}]})");
+    tqserve::DecodeResult spaced;
+    spaced.text = "\n  Paris.  \n\n";
+    begins("whitespace kept as sent", first, spaced, false,
+           head + R"({"role":"assistant","content":"\n  Paris.  \n\n"},{"role":"user","content":"And Spain?"}]})");
+    const std::string tools = R"(,"tools":[{"type":"function","function":{"name":"lookup","description":"d","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}}]})";
+    const std::string tfirst = first.substr(0, first.size() - 1) + tools;
+    tqserve::DecodeResult call;
+    call.text = "Let me check."; call.tool_calls.push_back({"lookup", R"({"q":"France"})"});
+    begins("tool call", tfirst, call, false,
+           head + R"({"role":"assistant","content":"Let me check.","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"France\"}"}}]},{"role":"tool","tool_call_id":"call_1","content":"Paris"}])" + tools);
+    check(tqserve::next_prompt_prefix(R"({"prompt":"raw text"})", reply, false, 512, "", true).empty(), "a completion request has no next prefix");
+}
+
 int main(int argc, char ** argv) {
+    test_next_prompt_prefix();
+    {  // finish_reason (GB10 27B 11-18): a reply that ended at end-of-sequence (engine drops the EOS id) said "length"
+        const std::vector<uint32_t> short_reply = {5, 6, 7};
+        check(tqserve::stopped_without_eos(short_reply, 512, false, 256), "short reply without EOS id stopped at end-of-sequence");
+        check(!tqserve::stopped_without_eos(std::vector<uint32_t>(512, 3), 512, false, 256), "max_tokens reached: length");
+        check(!tqserve::stopped_without_eos(short_reply, 512, true, 256), "ignore_eos: never a stop");
+        std::vector<uint32_t> loop(300, 9); loop.insert(loop.begin(), {1, 2});
+        check(!tqserve::stopped_without_eos(loop, 512, false, 256), "repeat guard cut stays length");
+    }
     {  // requests without sampling fields take the server defaults (--temperature / --top-p / --top-k); explicit values win
         const auto body = std::string(R"({"messages":[{"role":"user","content":"hi"}]})");
         const auto greedy = tqserve::parse_request(body, 64, "", true);

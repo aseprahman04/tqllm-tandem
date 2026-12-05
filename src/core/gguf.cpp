@@ -134,6 +134,8 @@ bool gguf_block_layout(uint32_t type, uint64_t & elems, uint64_t & bytes) {
         case GGML_Q5_1:   elems = 32;  bytes = 24;  return true;  // d, m, 32 high bits, 16 bytes of low nibbles
         case GGML_MXFP8:  elems = 32;  bytes = 33;  return true;  // per row: the E4M3 bytes, then the row's scales
         case GGML_NVFP4G: elems = 128; bytes = 76;  return true;  // F32 global, 8 E4M3 scales, 64 B of E2M1 nibbles
+        case GGML_NVFP4:  elems = 64;  bytes = 36;  return true;  // 4 UE4M3 scales, 32 B of E2M1 nibbles (ggml)
+        case GGML_FP8T:   elems = 128; bytes = 132; return true;  // F32 scale (repeated per block), 128 E4M3
         case GGML_GSQ_Q2_0: elems = 64; bytes = 18; return true;
         case GGML_TQ3_4S: elems = 32;  bytes = 16;  return true;
         case GGML_Q2_K:   elems = 256; bytes = 84;  return true;
@@ -152,6 +154,13 @@ bool gguf_block_layout(uint32_t type, uint64_t & elems, uint64_t & bytes) {
         case GGML_IQ4_XS: elems = 256; bytes = 136; return true;
         case GGML_TQ4:    elems = 128; bytes = 66;  return true;  // TQLLM: FP16 scale + 64 B of 4-bit codes
         case GGML_TQ3:    elems = 128; bytes = 50;  return true;  // TQLLM: FP16 scale + 48 B of 3-bit planes
+        case GGML_TQV12:  elems = 128; bytes = 66;  return true;  // TQLLM: FP16 scale + 4 x 16 B (8 x 12-bit index + 32 signs)
+        case GGML_TQT:    elems = 128; bytes = 66;  return true;  // TQLLM: FP16 scale + 64 B trellis stream
+        case GGML_TQT2:   elems = 128; bytes = 34;  return true;  // TQLLM: FP16 scale + 32 B 2-bit trellis stream
+        case GGML_TQT3:   elems = 128; bytes = 50;  return true;  // TQLLM: FP16 scale + 48 B 3-bit trellis stream
+        case GGML_FNT4: case GGML_FNT5: case GGML_FNT6: case GGML_FNT7:  // TQLLM: FP16 scale + 5 x k * 8 B trellis streams
+        case GGML_FNT4X: case GGML_FNT5X: case GGML_FNT6X: case GGML_FNT7X:
+            elems = 640; bytes = 2 + 40 * uint64_t(gguf_fnt_kb(type)); return true;
         default: return false;
     }
 }
@@ -292,6 +301,29 @@ GgufFile gguf_open_shard(const std::string & path, GgufDialect dialect) {
     }
     f.n_kv = n_kv;
     f.kv_end = uint64_t(r.in.tellg());
+    // TQV-12 files (docs/reference/formats.md): tensor type 305 + the codebook tag; any other tag is a codebook this build does not have
+    const auto tqv = f.kv.find("tqllm.tqv.codebook");
+    const bool tqv12 = tqv != f.kv.end();
+    if (tqv12 && tqv->second.str != "tqv12-v1")
+        throw std::runtime_error("GGUF " + path + ": TQV codebook \"" + tqv->second.str + "\" is not supported (this build has tqv12-v1)");
+    // TQT files: tensor type 306 + the code tag; another tag is a code this build does not decode
+    const auto tqt = f.kv.find("tqllm.tqt.code");
+    const bool tqt_c2 = tqt != f.kv.end();
+    if (tqt_c2 && tqt->second.str != "tqt-c2-v1")
+        throw std::runtime_error("GGUF " + path + ": TQT code \"" + tqt->second.str + "\" is not supported (this build has tqt-c2-v1)");
+    const auto tqt2 = f.kv.find("tqllm.tqt2.code");
+    const bool tqt2_c1 = tqt2 != f.kv.end();
+    if (tqt2_c1 && tqt2->second.str != "tqt2-c1-v1")
+        throw std::runtime_error("GGUF " + path + ": TQT2 code \"" + tqt2->second.str + "\" is not supported (this build has tqt2-c1-v1)");
+    const auto tqt3 = f.kv.find("tqllm.tqt3.code");
+    const bool tqt3_c1 = tqt3 != f.kv.end();
+    if (tqt3_c1 && tqt3->second.str != "tqt3-c1-v1")
+        throw std::runtime_error("GGUF " + path + ": TQT3 code \"" + tqt3->second.str + "\" is not supported (this build has tqt3-c1-v1)");
+    // FNT files: tensor types 330-333 / 338-341 + the code tag
+    const auto fnt = f.kv.find("tqllm.fnt.code");
+    const bool fnt_c2 = fnt != f.kv.end();
+    if (fnt_c2 && fnt->second.str != "fnt-c2w16-v1")
+        throw std::runtime_error("GGUF " + path + ": FNT code \"" + fnt->second.str + "\" is not supported (this build has fnt-c2w16-v1)");
     std::vector<std::pair<std::string, GgufTensor>> infos;
     for (uint64_t i = 0; i < n_tensors; ++i) {
         auto name = r.str();
@@ -308,6 +340,11 @@ GgufFile gguf_open_shard(const std::string & path, GgufDialect dialect) {
         t.type_header_offset = uint64_t(r.in.tellg());
         t.type = r.get<uint32_t>();
         if (dialect == GgufDialect::GsqRco && t.type == 42) t.type = GGML_GSQ_Q2_0;
+        if (t.type == GGML_TQV12 && !tqv12) throw std::runtime_error("GGUF TQV-12 tensor " + name + " without tqllm.tqv.codebook");
+        if (t.type == GGML_TQT && !tqt_c2) throw std::runtime_error("GGUF TQT tensor " + name + " without tqllm.tqt.code");
+        if (t.type == GGML_TQT2 && !tqt2_c1) throw std::runtime_error("GGUF TQT2 tensor " + name + " without tqllm.tqt2.code");
+        if (t.type == GGML_TQT3 && !tqt3_c1) throw std::runtime_error("GGUF TQT3 tensor " + name + " without tqllm.tqt3.code");
+        if (gguf_is_fnt(t.type) && !fnt_c2) throw std::runtime_error("GGUF FNT tensor " + name + " without tqllm.fnt.code");
         t.offset = r.get<uint64_t>();
         if (t.type == GGML_X3) {  // self-describing X3Record groups (the K can differ per expert): size from x3.bytes.<name>
             t.bytes = uint64_t(f.num("x3.bytes." + name, 0));

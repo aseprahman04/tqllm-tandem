@@ -34,8 +34,21 @@ void dflash_tree(const uint32_t * idx, const float * score, const uint32_t * anc
 void dflash_chain(const uint32_t * idx, const float * score, int want, uint32_t * tok, cudaStream_t);
 // idx[i] = ids[idx[i]] (draft-vocabulary row -> token id, on the device).
 void map_ids(uint32_t * idx, const uint32_t * ids, int n, cudaStream_t);
+// A [vocab][rank] selector table: BF16 values, or the file's Q4_K blocks (rank a multiple of 256) decoded per row read.
+struct SelTable {
+    const void * p = nullptr;
+    bool q4k = false;
+};
 void dflash_lattice(const uint32_t * cand, const float * unary, const __nv_bfloat16 * gate, int gate_stride,
-                    const __nv_bfloat16 * next, const __nv_bfloat16 * prev, uint32_t anchor, int n, int rank,
+                    SelTable next, SelTable prev, uint32_t anchor, int n, int rank,
                     float * score, cudaStream_t, const uint32_t * anchor_dev = nullptr);
 
+// DFlash2 drafter layer primitives (the drafter's own; same arithmetic as the 27B's, no RoPE scaling)
+void dflash_rms(const __nv_bfloat16 * x, int xts, int xrs, const float * w, __nv_bfloat16 * y, int yts, int yrs, int len,
+                int rows, int n, float eps, cudaStream_t);
+void dflash_rope(__nv_bfloat16 * x, int ts, int n, int heads, int dim, int rot, const int * dpos0, float theta, cudaStream_t);
+void dflash_cache_write(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, __nv_bfloat16 * kc,
+                        __nv_bfloat16 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t, int ring);
+void dflash_swiglu(const __nv_bfloat16 * gu, int n, int F, __nv_bfloat16 * act, cudaStream_t);
+void dflash_residual(__nv_bfloat16 * x, const __nv_bfloat16 * y, int n, cudaStream_t);
 } // namespace tqllm_cuda

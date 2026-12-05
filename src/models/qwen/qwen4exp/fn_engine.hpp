@@ -5,10 +5,12 @@
 //   chunk (--prefill-chunk wins), gsq_rco=1, layer_slots=<per-layer routing plan, scaled to the slots>
 // Pilot only: hot_map=<int32 map>, cold_slots=16, cold_host_mb=3072, cold_readers=0; no packed bank or pruning.
 // One slot, greedy MTP speculative decoding (exact: tokens identical to plain greedy). A fresh DecodeModel per request
-// resets the recurrent, PLE, attention and MTP state (--prompt-cache on with --np > 1: kept, see SlotState::snap_); the
+// resets the recurrent, PLE, attention and MTP state (--prompt-cache on: kept, see SlotState::snap_); the
 // expert caches persist across requests.
 #include "fn_model.hpp"
+#include "conversation_state.hpp"
 #include <array>
+#include "dflash2_drafter.hpp"
 #include "engine.hpp"
 #include "decode_rules.hpp"
 #include "memory_plan.hpp"
@@ -16,11 +18,14 @@
 #include "cold_expert_memo.hpp"
 #include "expert_read_pool.hpp"
 #include "expert_fetch_queue.hpp"
+#include "fn_host_tier.hpp"
 
 namespace tqllm::flashnext {
 using ColdFetchQueue=ExpertFetchQueue<std::array<ExpertPayload,3>>;
 struct FnServe {
     std::vector<std::string> ggufs; std::string mtp, experts, draft_vocab, hot_map_path, cold_store_path;
+    std::string dflash;  // manifest dflash=: the DFlash2 drafter GGUF (one sequence drafts with it; several use MTP)
+    std::unique_ptr<tqllm::Dflash2Drafter> drafter; std::unique_ptr<Device<__nv_bfloat16>> dfl_feat; size_t dfl_feat_rows = 0;
     std::string layer_slots;  // manifest layer_slots=: per-layer expert slots when no experts file carries a .slots plan
     std::unique_ptr<ColdExpertStore> cold_store;
     bool cold_fast = false, cold_reclaim_hot = false, cold_mmap = false, cold_streaming = false;
@@ -40,7 +45,12 @@ struct FnServe {
     size_t seq_fixed = 0;  // several sequences: one sequence's state beside its K/V (measured at load, sequence_fixed_bytes)
     size_t state_full = 0; int state_tokens = 0;  // one sequence's full-context state (context_keep) and its token count
     size_t plan_budget = 0;  // free + bank bytes after the warm-up (pool trimmed, 256 MB steps): a prompt length always plans the same chunk / block
+    size_t mtp_bank_bytes = 0;  // the MTP expert bank's device bytes at start (the plan's catch-up term and a multi-chunk prompt's room)
     float * res_host = nullptr; size_t res_host_cap = 0;  // pinned prompt residuals of a multi-chunk prefill (one prefill at a time)
+    // experts read from the GGUF on demand: the pinned host tier under the banks (decode_rules.hpp host_tier_blocks)
+    std::unique_ptr<tqllm::flashnext::TierLoader> tier_loader; std::unique_ptr<tqllm::HostExpertTier> tier; char * tier_mem = nullptr;
+    uint64_t tier_rows_per_token = 0, tier_kv_per_token = 0, tier_ring_half = 0;  // ring: one half of the prefill stream ring at full size  // a prompt's host bytes per token (decode_rules.hpp prompt_host_bytes)
+    void fit_tier(uint64_t need);  // the tier's elastic chunks to the RAM available (host_expert_tier.hpp fit_tier_chunks)
 };
 class FlashNextEngine final : public tqllm::Engine {
     FnServe f_; uint32_t context_;
@@ -55,6 +65,7 @@ class FlashNextEngine final : public tqllm::Engine {
         ColdFetchQueue::Stats cold_fetch_at_decode_{};
         size_t plan_catchup_bytes_ = 0;             // the plan's catch-up peak: what an overlapped refill must leave free
         bool refilled_ = false;                     // this request's prefill borrowed banks and the refill brought them back
+        tqllm::flashnext::DrafterPick pick_{};                      // one sequence with a DFlash2 drafter: which drafter drafts (decode_rules)
         // per request: offered_ drafts, taken_[m] the steps that kept m tokens (LEDGER decode steps)
         std::vector<int> ctx_; size_t plen_ = 0; uint64_t copied_ = 0;  // prompt + output so far (copy drafts), steps that verified a copy
         std::vector<int> out_; mutable std::vector<uint32_t> out_view_; int generate_ = 0, d1_ = 0; bool done_ = true; uint64_t steps_ = 0, toks_ = 0, offered_ = 0; std::array<uint64_t, 17> taken_{}; uint64_t prefill_us_ = 0, decode_us_ = 0;
@@ -63,24 +74,88 @@ class FlashNextEngine final : public tqllm::Engine {
         // --prompt-cache on: the model stays after its request; snap_ = a prompt position (kTail before the end of the
         // prompt in seq_) whose recurrent conv / state and PLE history rows were copied during the prefill, so a prompt
         // that starts with seq_[0, snap_] prefills only from snap_ (an agent's next turn: earlier turns + new message)
-        std::vector<int> seq_; int snap_ = 0;
+        // live_ (one slot): the position the finished request's own state ended at (seq_ = prompt ++ output); a next turn
+        // that repeats seq_[0, live_] reads only its new part, without a restore (reusable_from)
+        // snap_rows_: the step size that read [snap_, end) when the snapshot was taken (0: the chunk); a restore reads alike
+        // chat_: the last prompt was a chat prompt (turn chunks): its state is kept at its last message start only, never at
+        // live_ (decode steps read the reply, a cold read reads it as a chunk)
+        std::vector<int> seq_; int snap_ = 0, live_ = 0, snap_rows_ = 0; bool chat_ = false;
+        bool serving_ = false;  // a request is in this slot (spec_begin .. spec_finish / spec_abort): --split experts rank 1 is not idle
         std::vector<std::unique_ptr<Device<float>>> snap_state_, snap_conv_, snap_ple_;
+        // prefill_ahead (one slot, turn chunks): the state at the generation prompt stays as alt_ while the snapshot moves
+        // to the end of the answer as the client is expected to send it back; a next prompt that differs there (the client
+        // sent the reasoning back, or the same prompt again) resumes from alt_
+        std::vector<int> alt_seq_; int alt_snap_ = 0; bool stash_ = false;
+        std::vector<std::unique_ptr<Device<float>>> alt_state_, alt_conv_, alt_ple_;
+        void swap_alt() { std::swap(seq_, alt_seq_); std::swap(snap_, alt_snap_); snap_state_.swap(alt_state_); snap_conv_.swap(alt_conv_); snap_ple_.swap(alt_ple_); }
+        void drop_alt() { alt_seq_.clear(); alt_snap_ = 0; alt_state_.clear(); alt_conv_.clear(); alt_ple_.clear(); }
+        // turn chunks: the state at the last chunk-grid boundary inside the kept message (turn_grid_kept_at), so the same
+        // message with more text in it resumes there instead of reading afresh; valid while the K/V below it is unchanged
+        std::vector<int> grid_seq_; int grid_snap_ = 0;
+        std::vector<std::unique_ptr<Device<float>>> grid_state_, grid_conv_, grid_ple_;
+        void swap_grid() { std::swap(seq_, grid_seq_); std::swap(snap_, grid_snap_); snap_state_.swap(grid_state_); snap_conv_.swap(grid_conv_); snap_ple_.swap(grid_ple_); }
+        void drop_grid() { grid_seq_.clear(); grid_snap_ = 0; grid_state_.clear(); grid_conv_.clear(); grid_ple_.clear(); }
+        // and at the message's last selection-block boundary inside a grid chunk (turn_block_kept_at), taken mid-chunk
+        std::vector<int> block_seq_; int block_snap_ = 0;
+        std::vector<std::unique_ptr<Device<float>>> block_state_, block_conv_, block_ple_;
+        void swap_block() { std::swap(seq_, block_seq_); std::swap(snap_, block_snap_); snap_state_.swap(block_state_); snap_conv_.swap(block_conv_); snap_ple_.swap(block_ple_); }
+        void drop_block() { block_seq_.clear(); block_snap_ = 0; block_state_.clear(); block_conv_.clear(); block_ple_.clear(); }
+        uint64_t conv_ = 0;  // the conversation this slot's kept state belongs to (0: none)
     };
-    // the next turn re-renders the end of the last prompt (assistant header) differently. A reused prompt is not
-    // byte-identical to an uncached one at any tail (10de944a: 256, both chunks layer-major, still differed): the prefill
-    // kernels are not chunk-size invariant, so --exact on warns (exact_conflicts)
+    // prompts that are not chat prompts keep their state kTail before the end. Such a reused prompt is not byte-identical
+    // to an uncached one at any tail (10de944a: 256, both chunks layer-major, still differed): the prefill kernels are not
+    // chunk-size invariant. Chat prompts prefill in turn chunks instead (decode_rules.hpp turn_starts) and are exact.
     static constexpr int kTail = 64;
-    bool caching() const { return f_.cp->run.prompt_cache && slots_.size() > 1; }
-    static int reuse(const SlotState & s, const std::vector<uint32_t> & prompt) {  // prompt tokens [0, snap_) are reusable
-        return s.model_ ? reusable_prefix(s.seq_, s.snap_, prompt) : 0;
+    bool caching() const { return tqllm::flashnext::prompt_cache_keeps(f_.cp->run.prompt_cache, slots_.size()); }
+    // turn chunks: the prompt cache is on and the chat template's message-start token is known
+    bool turns() const { return caching() && f_.cp->run.im_start != ~0u; }
+    // conversations moving between slots, the park and other boxes: several slots only
+    bool sharing() const { return caching() && slots_.size() > 1; }
+    static int reuse(const SlotState & s, const std::vector<uint32_t> & prompt) {  // prompt tokens [0, live_ or snap_) are reusable
+        return s.model_ ? std::max(reusable_from(s.seq_, s.live_, s.snap_, prompt), reusable_prefix(s.alt_seq_, s.alt_snap_, prompt)) : 0;
     }
     void take_snapshot(SlotState & s);   // copy the recurrent and PLE state at the current position
+    // the same into the grid (which 0, turn_grid_kept_at) or block (1, turn_block_kept_at) state: every layer (-1) or one
+    void take_kept(SlotState & s, int which, int layer);
+    // --prompt-cache: the kept sequence's K/V capacity grown to `rows` with its state (kept_sequence_rows); false when the
+    // memory does not hold it (the state may be partly grown then: the caller drops it)
+    // lend: a long prompt follows (its plan borrows banks): what is short comes from whole banks lent to that prompt
+    // (kv_lent_: refilled with the others after it) instead of banks rebuilt smaller first (RTX 3090 split, 64K after
+    // 32K: 8 banks rebuilt in 1.3 s, then 12 lent to the prompt anyway)
+    bool grow_kept(DecodeModel & m, size_t rows, bool lend = false);
+    std::map<int, std::vector<int>> kv_lent_;  // layer -> its resident experts before grow_kept lent its bank
     void restore_snapshot(SlotState & s, int p);  // back to position p (= snap_): recurrent / PLE state copied back, K/V and history cut
     // TQLLM_DEBUG=pc_verify: after a restore, prefill [0, p) into a fresh sequence (64-token steps) and print how far each
     // restored state buffer is from it (relative rms; a wrong buffer is ~1, rounding ~1e-3)
     void pc_verify(const std::vector<int> & ids, int p);
+    // the slot's kept state (snap_) as a conversation state blob, and back into an idle slot (fn_state_io.cpp)
+    std::string state_layout(int p) const;
+    std::unique_ptr<StateBlob> export_from(SlotState & s);
+    std::string import_into(SlotState & s, const StateBlob & b);
+    // kept states parked outside the slots (ConversationStateStore "local", the prompt park's rules + a byte budget): a slot
+    // a new conversation takes parks its kept state; a follow-up resumes from the park in whichever slot it gets
+    std::unique_ptr<tqllm::ConversationStateStore> park_; uint64_t conv_clock_ = 0;
+    void park_init();
+    size_t park_budget() const;
+    int park_best(const std::vector<uint32_t> & prompt, uint64_t * conv) const;
+    void park_swap(const std::vector<uint32_t> & prompt);  // spec_begin, before the slot's own reuse is decided
+    void park_note(const char * what, tqllm::ConversationStateStore::Put put) const;
+public:
+    std::unique_ptr<StateBlob> export_state(int slot) override;
+    std::string import_state(int slot, const StateBlob & blob) override;
+    std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) override;
+    std::string adopt_state(StateBlob blob) override;
+    void release_state(uint64_t conv) override;
+private:
     std::vector<SlotState> slots_; int cur_ = 0;
+    // --split experts, rank 1: every serving call holds the box lock, so the helper computes rank 0's forwards only between
+    // them and only while no request of this box's own is in a slot (src/experts/expert_parallel.hpp)
+    tqllm::ExpertParallel * ep_helper() const { return f_.cp && f_.cp->run.experts && f_.cp->run.experts->rank() == 1 ? f_.cp->run.experts.get() : nullptr; }
+    std::unique_lock<std::recursive_mutex> ep_lock() { auto * e = ep_helper(); return e ? e->lock() : std::unique_lock<std::recursive_mutex>(); }
+    void ep_note_state() { if (auto * e = ep_helper()) e->note_idle(); }  // under ep_lock: idle again -> lease to rank 0
     std::function<void()> first_token_hook_;  // set_first_token_hook
+    tqllm::Dflash2Drafter::EmbedFn dfl_embed();
+    tqllm::Dflash2Drafter::HeadFn dfl_head();
     void trace_step(int slots, int drafts, const std::vector<std::pair<size_t, std::vector<int>>> & per_slot, const std::vector<int> & slot_ids);
     uint64_t batched_steps_ = 0, serial_steps_ = 0;  // spec_step: one verify pass for all slots / one slot at a time (TQLLM_DEBUG=mem)
     SlotState & S() { return slots_[size_t(cur_)]; }
@@ -96,26 +171,35 @@ public:
     FlashNextEngine(const std::string & manifest, uint32_t context, int nslots, const FnConfig & options);
     // TQLLM_DEBUG=mem: where the device memory is (MiB); "other" = KV, QSA keys, recurrent state, CUDA context
     void ledger(const char * at) const;
+    void stop_followers() override { if (f_.cp && f_.cp->run.experts) f_.cp->run.experts->stop_peer(); }
+    ~FlashNextEngine() override { if (auto * e = ep_helper()) e->close(); }
     // borrowed banks back, filled with the prompt's most-routed experts (Strata does the same)
     // after release_prefill (buffers freed, pool trimmed): the ledger rebuilds the borrowed banks; a bank that no longer
     // fits refills on its first use in decode
     void refill_borrowed();
     void arena_resize(size_t bytes);
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override;
+    void spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count);
+    // a prefill that threw: its buffers go and the banks it borrowed come back (else every later long prompt plans with
+    // the banks missing and fails the same way)
+    void abort_prefill();
     bool spec_advance() override;
     void remember_copy(SlotState & sl);
     void spec_abort(int s) override {  // a failed request: the slot no longer counts as running, its state is dropped
         if (s < 0 || size_t(s) >= slots_.size()) return;
+        const auto lk = ep_lock();
         auto & sl = slots_[size_t(s)];
-        sl.done_ = true;
+        sl.done_ = true; sl.serving_ = false; ep_note_state();
         try { if (sl.model_) { cudaDeviceSynchronize(); cudaGetLastError(); sl.model_.reset(); } } catch (...) {}
-        sl.snap_ = 0;
+        sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
     }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
+        const auto lk = ep_lock();
+        struct Done { FlashNextEngine & e; SlotState & sl; ~Done() { sl.serving_ = false; e.ep_note_state(); } } done{*this, S()};
         bind();
         while (spec_advance()) {}
         // steps, drafted, accepted drafts, decode us, prefill us (tqserve timings)
-        if (stats) { stats[0] = S().steps_; stats[1] = S().steps_ * uint64_t(f_.drafts); stats[2] = S().toks_ - S().steps_; stats[3] = S().decode_us_; stats[4] = S().prefill_us_; }
+        if (stats) reply_timings(stats, S());
         std::vector<uint32_t> r(S().out_.begin(), S().out_.end());
         if (tqllm::debug_on("mem")) {  // the decode phase's expert cache traffic (the warm-prompt decode question of 10-17)
             const auto s = f_.cache->stats(), & b = S().stats_at_decode_, m = f_.mtp_cache->stats(), & mb = S().mtp_stats_at_decode_;
@@ -128,6 +212,12 @@ public:
                          (unsigned long long) (s.miss_copies - b.miss_copies), double(s.miss_copy_bytes - b.miss_copy_bytes) / 1e9, double(s.pf_copy_bytes - b.pf_copy_bytes) / 1e9,
                          (unsigned long long) (s.refetch - b.refetch), (unsigned long long) (s.refetch_soon - b.refetch_soon), double(s.refetch_bytes - b.refetch_bytes) / 1e9,
                          (unsigned long long) (s.pf_evicted_unused - b.pf_evicted_unused));
+            {   const double toks = std::max<double>(1, double(S().toks_));
+                std::fprintf(stderr, "LEDGER decode link: %.2f MB per token (demand %.2f, guesses %.2f) | guesses queued %llu copied %llu expired %llu promoted %llu shared %llu refused %llu | pickups %llu (%llu late) | most guess copies ahead of a demand %llu\n",
+                             double(s.transfer_bytes - b.transfer_bytes) / 1e6 / toks, double(s.miss_copy_bytes - b.miss_copy_bytes) / 1e6 / toks, double(s.pf_copy_bytes - b.pf_copy_bytes) / 1e6 / toks,
+                             (unsigned long long) (s.pf_queued - b.pf_queued), (unsigned long long) (s.pf_started - b.pf_started), (unsigned long long) (s.pf_expired - b.pf_expired),
+                             (unsigned long long) (s.pf_promoted - b.pf_promoted), (unsigned long long) (s.pf_shared - b.pf_shared), (unsigned long long) (s.pf_refused - b.pf_refused),
+                             (unsigned long long) (s.pickups - b.pickups), (unsigned long long) (s.late_pickups - b.late_pickups), (unsigned long long) s.demand_behind_max); }
             { unsigned long long d[3] = {0, 0, 0}; tqllm_cuda::moe_dedup_stats(d);
               if (d[0]) std::fprintf(stderr, "LEDGER device maps since start: %llu layer calls, %.1f groups and %.1f distinct experts per call\n",
                                      d[0], double(d[1]) / double(d[0]), double(d[2]) / double(d[0])); }
@@ -137,11 +227,20 @@ public:
                          S().decode_us_ / 1e3 / std::max<double>(1, double(S().steps_)), (unsigned long long) S().offered_, (unsigned long long) S().copied_, kept.c_str());
             std::fprintf(stderr, "LEDGER slot steps since start: batched %llu, one slot at a time %llu | decode arena high %.0f of %.0f MB | host blocked since start: ids D2H %.0f ms, cache prepare %.0f ms, prefetch issue %.0f ms\n", (unsigned long long) batched_steps_, (unsigned long long) serial_steps_,
                          f_.arena.high / 1048576.0, f_.arena.size / 1048576.0, g_host_ms[0], g_host_ms[1], g_host_ms[2]);
+            if (f_.tier) { const auto & ts = f_.tier->stats(); const auto ti = f_.tier->index_stats();
+                std::fprintf(stderr, "LEDGER host tier since start: %d of %d blocks held, hits %llu, drive reads %llu (%.0f ms), prompt stream reads %llu, demoted %llu, released %llu, evicted %llu, fences %llu, refused %llu\n",
+                             f_.tier->resident(), f_.tier->blocks(), (unsigned long long) ti.hits, (unsigned long long) ts.loads, ts.load_ms,
+                             (unsigned long long) ts.stream_reads, (unsigned long long) ts.demotes, (unsigned long long) ti.released,
+                             (unsigned long long) ti.evictions, (unsigned long long) ti.fences, (unsigned long long) ti.refused); }
             std::fprintf(stderr, "LEDGER decode rounds %llu | since start: prefetched %llu used %llu, pf pending %llu running %llu waited-unread %llu skipped %llu\n",
                          (unsigned long long) S().steps_, (unsigned long long) f_.cache->prefetched(), (unsigned long long) f_.cache->prefetch_used(),
                          (unsigned long long) s.pf_pending, (unsigned long long) s.pf_running, (unsigned long long) s.pf_waited_unread, (unsigned long long) s.pf_skipped);
         }
         if (!caching()) S().model_.reset();
+        else if (slots_.size() == 1 && S().model_ && !S().out_.empty()) {  // the reply's state stays for the next turn
+            S().seq_.insert(S().seq_.end(), S().out_.begin(), S().out_.end());
+            S().live_ = !S().chat_ && S().model_->position + 1 == int(S().seq_.size()) ? S().model_->position : 0;
+        }
         S().prompt_res_.reset();
         return r;
     }
@@ -154,8 +253,14 @@ public:
     }
     int slots() const override { return int(slots_.size()); }
     void set_first_token_hook(std::function<void()> hook) override { first_token_hook_ = std::move(hook); }
+    // one slot, turn chunks: while idle, prefill the answer's message as the client will send it back (tqserve renders
+    // `prefix`, the next prompt up to the next message start) from the state kept at the generation prompt; the next
+    // request then resumes at that message start and reads only its new message. Exact: the answer's message is a chunk
+    // of its own in a cold read too.
+    bool prefill_ahead(int s, const std::vector<uint32_t> & prefix) override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override {
-        return caching() && s >= 0 && s < int(slots_.size()) ? uint32_t(reuse(slots_[size_t(s)], prompt)) : 0;
+        if (!caching() || s < 0 || s >= int(slots_.size())) return 0;
+        return uint32_t(std::max(reuse(slots_[size_t(s)], prompt), park_best(prompt, nullptr)));  // a parked state resumes in any slot
     }
     void select_slot(int s) override { require(s >= 0 && s < int(slots_.size()), "Flash-Next slot out of range"); cur_ = s; }
     // one step for every listed slot: each drafts with its own MTP state, one verify pass covers all of them

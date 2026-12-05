@@ -1,7 +1,7 @@
 #pragma once
 // Weight formats as strategies. A format turns a GGUF tensor into a device matrix and supplies the kernels the engine
 // needs for it; the engine never branches on a format. Add a format: one .cpp in src/formats/ (kernels in
-// src/formats/weight/) plus one line in registry.cpp. GGUF type ids >= 300 are reserved for TQLLM-only formats.
+// src/formats/weight/) plus one line in weight_registry.cpp. GGUF type ids >= 300 are reserved for TQLLM-only formats.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -63,6 +63,9 @@ struct WeightFormat {
                                const int *, int n, int topk, bool per_expert_input, cudaStream_t) const;
     // u4h-family kernel id (-1: none). Dedup: one block per unique expert, map layout in quant_kernels.cuh.
     virtual int u4h_id() const { return -1; }
+    // kernel format the grouped expert kernels (k_expert_matvec / k_expert_gemm) run this format's banks with: u4h_id, or
+    // the UD types' fmt 8..12 (no u4h_id); a TQFN_TILED bank is tiled by this id (packed_experts.hpp expert_tile_bpb)
+    virtual int expert_kernel_id() const { return u4h_id(); }
     virtual bool has_expert_dedup() const { return u4h_id() >= 0; }
     virtual void expert_matvec_dedup(const Mat &, const __half *, __nv_bfloat16 *, int rows, const int * dmap, int groups, cudaStream_t) const;
     // two matrices of this format (gate, up) over the same dedup map in one launch
@@ -75,20 +78,28 @@ struct WeightFormat {
     virtual void dequant_h(const Mat &, __half * out, cudaStream_t) const = 0;
     // Rows [row0, row0 + nrows) of dequant_h into out [nrows][cols], for an engine that has no whole-matrix FP16 scratch
     // (the target's 200K-row lm_head is dumped in 2048-row chunks for the drafter's trainer). false: no row-range kernel.
-    virtual bool dequant_rows_h(const Mat &, __half * out, int row0, int nrows, cudaStream_t) const { return false; }
+    virtual bool dequant_rows_h(const Mat &, __half * /*out*/, int /*row0*/, int /*nrows*/, cudaStream_t) const { return false; }
     // int8 prefill without an FP16 round trip: weights quantised straight to int8 [rows][cols] (row-major) plus the
     // per-row scales row_scale[r] = amax/127 (1 for a zero row), the same rule as int8_quant_rows. false: use the
     // dequant_h + per-chunk quantise path (the default for every format).
-    virtual bool dequant_i8(const Mat &, int8_t * w8, float * row_scale, cudaStream_t) const { return false; }
+    virtual bool dequant_i8(const Mat &, int8_t * /*w8*/, float * /*row_scale*/, cudaStream_t) const { return false; }
+    // dequant_i8 above returns true (the engine then needs no FP16 scratch for this format's int8 GEMMs)
+    virtual bool has_dequant_i8() const { return false; }
+    // dequant_i8 of the weights times col_mul[column] (SmoothQuant column scales, cols floats on the device); false: not
+    // supported (the engine then smooths through dequant_h, or not at all for a format with a plain dequant_i8)
+    virtual bool dequant_i8_cm(const Mat &, const float * /*col_mul*/, int8_t * /*w8*/, float * /*row_scale*/, cudaStream_t) const {
+        return false;
+    }
+    virtual bool has_dequant_i8_cm() const { return false; }
     // Device bytes per row of the data / aux arrays when rows are stored contiguously (a row range is then a Mat of its
     // own: p + r0 * row_bytes, aux + r0 * aux_row_bytes); 0 = not row-sliceable.
     virtual size_t row_bytes(int /*cols*/) const { return 0; }
     virtual size_t aux_row_bytes(int /*cols*/) const { return 0; }
     // Optional kernel for max_matvec_cols() < n < the cuBLAS threshold; false = use dequant + GEMM.
-    virtual bool gemm(const Mat &, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t) const { return false; }
+    virtual bool gemm(const Mat &, const __half * /*x*/, __nv_bfloat16 * /*y*/, int /*n*/, cudaStream_t) const { return false; }
     virtual bool has_gemm() const { return fused_gemm_cols() > 0; }  // gemm() above is implemented (prefill dispatch, prefill_path.hpp)
     // y [n][rows] F32 through the u4h-family GEMM (weights read once per 64 columns); false: no GEMM for this format
-    bool gemm_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const;
+    virtual bool gemm_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const;
     // u4h kernel family id with an F32-output GEMM (u4h_family_gemm_f32), including the UD types that are not u4h_id()
     // formats (gemm_f32 above keeps u4h_id(), so engines that call it are unchanged)
     virtual int gemm_f32_id() const { return u4h_id(); }
@@ -104,6 +115,10 @@ struct WeightFormat {
 // Format that loads GGUF type `gguf_type`, or null. The loaded Mat may point at a different (runtime) format,
 // e.g. Q4_0 loads as W4S when every 128-group shares one scale.
 const WeightFormat * weight_format(uint32_t gguf_type);
+// A resident K6 / K5 matrix (16-row multiple, 128-column multiple) rewritten in place as 16-row x 4-block tiles and switched to
+// its tiled format: the same kernels and output bits, every warp load one contiguous run (GB10 decode matvec ~185 -> ~215
+// GB/s). The tiled Mat is not row-sliceable and has no expert paths. false: format or shape without tiles (Mat unchanged).
+bool tile_dense(Mat & m, cudaStream_t s = nullptr);
 void register_weight_format(uint32_t gguf_type, std::unique_ptr<WeightFormat>);
 // Replaces format `gguf_type` with wrap(old): the wrapper keeps the old format and forwards what it does not replace (plugin
 // patches, plugin_format.hpp). Call before any model loads: matrices loaded earlier keep the old format.

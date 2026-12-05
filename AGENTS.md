@@ -68,7 +68,7 @@ component live in the same folder. Dependencies point down only, and `tests/test
         v
   src/engine/                Model (opens a file, asks the registry for the engine, forwards every call): backend
                              neutral, no CUDA / Metal include; engine interface (engine.hpp) and registry (registry.hpp)
-  src/backends/<platform>/   one folder per platform: cuda/, metal/, android/. builtin_<platform>.cpp lists the engines
+  src/backends/<platform>/   one folder per platform: cuda/, metal/, android/, vulkan/. builtin_<platform>.cpp lists the engines
                              that platform serves (register_builtin_engines), beside its loaders and its engine code.
                              Engine level: may use models, components and core; no model includes a backend.
         |
@@ -79,6 +79,7 @@ component live in the same folder. Dependencies point down only, and `tests/test
         qwen/qwen2           the draft-model forward
         glm/glm5next         GLM-5.3-Flash (DSA attention, MoE)
         minimax/m3           MiniMax-M3.1-Flash (GLM kernels through src/experts)
+        inkling2/loop        Inkling-2-Mini (24 layers, core 6..17 looped three times, depth attention, NVFP4 / MXFP8 experts)
         deepseek/ gemma/ ...   next architectures, same shape
         |   a model may use any component below; it never includes another model
         v
@@ -108,7 +109,7 @@ component live in the same folder. Dependencies point down only, and `tests/test
 4. K/V memory goes through `src/kv` (KvStore / KvMemory). A model does not allocate its own K/V buffers, so KV
    formats and TqCache work for every architecture.
 5. Weights go through the WeightFormat registry. A new format is its files in `src/formats/weight/` (a folder of its
-   own when it has several) plus one line in `registry.cpp`, and it passes the format tests.
+   own when it has several) plus one line in `weight_registry.cpp`, and it passes the format tests.
 6. Expert routing, expert GEMM and expert caches live in `src/experts` and are shared by every MoE architecture.
    There is no MoE model folder.
 7. Device code (`.cu`, `.cuh`) sits next to the host code of the same component.

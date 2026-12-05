@@ -11,15 +11,21 @@
 
 namespace tqllm {
 // --exact on (default): every step at the reference precision (FP16 / BF16 activations and KV, no int8 / FP8 GEMMs, no
-// CPU-served experts) unless memory forces a smaller KV, which is logged. --exact off lets each engine take its measured
+// CPU-served experts) unless memory forces a smaller KV, which is logged. With the prompt cache (Flash-Next default where
+// memory fits) a long prompt's prefill is split at its reuse point, first read included. --exact off lets each engine take its measured
 // approximations (docs/reference/options.md, "Exact and speed")
 struct EngineOptions {
     std::string cache_k, cache_v;  // -ctk / -ctv KV codecs (tq3, q8, q4, tcq3 / tq3, tq2s, tcq2, q8, q4); only one set:
                                    // V = K, or K = tq3. --kv FORMAT names a whole-cache format (tqserve --list-kv)
     std::string kv;
     bool exact = true;  // --exact on|off (see above)
+    int dense_bits = 8;  // --dense-bits 8|4: with --exact off, the bits of the dense projections and LM head where an engine
+                         // quantizes them (Inkling-2-Mini on Metal); 4 trades quality (KLD gate) for decode speed
+    int expert_kernels = -1;  // --expert-kernels auto|tensor|warp: the routed-expert kernel family (Inkling-2-Mini CUDA). The two
+                              // round differently, so the family changes the greedy text; auto (-1) picks it by a fixed rule
+                              // (device, residency), never by timing, so a launch gives the same text on every start
     int qsa_from = -1;  // --qsa-from N|off: QSA sparse attention for rows past N keys when the model file carries QSA indexers
-                        // (-1: the file's qsa.sparse_from, else 49152; 0 / off: always dense). The value changes the text.
+                        // (-1: Metal the file's qsa.sparse_from, else 49152; CUDA dense, QSA is opt-in there; 0 / off: always dense). The value changes the text.
     std::string kv_store = "flat";  // --kv-store POLICY: where KV rows live (src/kv/kv_store.hpp; flat, paged, tiered)
     RopeScaling rope;   // --rope-scaling none|linear|yarn --rope-scale F --yarn-orig-ctx N ... (llama.cpp names)
     int kv_compact = 0;    // --kv-compact R: TqCache compaction (opt-in): while the server is idle, old evicted 8K blocks become
@@ -28,19 +34,40 @@ struct EngineOptions {
                                    // queries (the question), at the cost of that time before the first token
     int prefill_int8 = -1;  // --prefill-int8 on|off: prefill GEMMs in int8 (per-row x per-token scales) default on RTX 30 / 40 / 50, opt-in elsewhere (sm_80+)
     int prefill_fp8 = -1;  // --prefill-fp8 on|off: prefill GEMMs in FP8 (E4M3, per-row x per-token scales); default on GB10 (validated), opt-in on other sm_89+ GPUs
-    bool prompt_cache = false;  // --prompt-cache on|off: one slot keeps the previous request's cache and prefills only the
+    bool prompt_cache = false;  // --prompt-cache on|off: each slot keeps its conversation's cache and prefills only the
                                 // part of a new prompt past the shared prefix (on with --kv-compact)
+    bool prompt_cache_set = false;  // --prompt-cache given: without it an engine may choose by memory fit (Flash-Next on unified
+                                    // memory with --exact off, decode_rules.hpp prompt_cache_by_fit)
+    int prompt_park = -1;       // --prompt-park N: kept conversation states parked outside the slots (host memory), so a
+                                // follow-up resumes after its slot served others; -1: from memory, 0: off
     bool kv_stage = true;  // --kv-stage on|off: with --kv-host, old positions move to host and are staged back per layer at
                            // link speed (one slot, compressed KV); off: the newest positions stay in host memory
     long kv_host = -1;  // --kv-host N: last N positions of each sequence's KV in host memory (read over PCIe); -1: the fit
                         // decides (0 when the context fits, else the fewest that do)
     std::string draft_model;   // -md / --model-draft: DFlash2 drafter GGUF (the MTP head is then not loaded)
-    int tp_rank = 0, tp_world = 1, tp_port = 29600;  // --tp-rank R --tp-peer IP [--tp-port P]: MiniMax over two linked boxes
+    int tp_rank = 0, tp_world = 1, tp_port = 29600;  // --tp-rank R [--tp-world N (2)] --tp-peer IP [--tp-port P]: one process per GPU
     std::string tp_peer;       // rank 0's address on the linked network (rank 1 runs `glm-gpu MODEL --tokens 1 --tp-rank 1 ...`)
+    bool split_layers = false; // --split layer (with --tp-rank): each rank (GPU) holds a contiguous range of layers, the hidden
+                               // rows go rank to rank (exact; capacity: two GPUs hold one model). docs/steering plans multi-gpu
+    bool split_experts = false; // --split experts (with --tp-rank, Flash-Next): while rank 1 has no request of its own it computes
+                                // the experts e % 2 == 1 of rank 0's decode forwards (exact: same kernels, combine in one-box order)
+    std::vector<uint32_t> split_at;  // --split-at A[,B,...]: first layer of rank 1 (2, ...); empty: sized by each GPU's free memory
     std::vector<std::string> plugins;          // --plugin PATH (repeatable): weight-format plugins, CUDA builds (docs/guides/plugins.md)
     std::vector<std::string> inexact_patches;  // set by the plugin loader: applied patches not byte-identical to the built-in
     std::string hot_map;       // --hot-map FILE: MiniMax routing counts; the busiest experts are preloaded, the rest stay on disk
+    std::string ablate;        // --ablate FILE: Flash-Next directional ablation from a TQAB file (docs/reference/options.md); empty: off
     bool native_mtp = false;   // --mtp: draft with the model's own MTP (nextn) head, no -md (text-only, greedy, --np 1; depth 4 by default)
+    // runtime LoRA adapters (llama.cpp names): --lora FILE / --lora-scaled FILE S (repeatable; ids 0, 1, ... in order),
+    // --lora-scale S (the scale of --lora adapters, 1), --lora-init-without-apply (every adapter starts at scale 0). A
+    // request's "lora": [{"id": 0, "scale": 1.0}] sets the scales for that request (unlisted adapters 0).
+    std::vector<std::string> lora;
+    std::vector<float> lora_scaled;  // per adapter: its --lora-scaled S, or NaN for --lora (lora_scale applies)
+    float lora_scale = 1.f;
+    bool lora_init_without_apply = false;
+    float lora_init(size_t i) const {  // the scale adapter i starts with
+        if (lora_init_without_apply) return 0.f;
+        return i < lora_scaled.size() && lora_scaled[i] == lora_scaled[i] ? lora_scaled[i] : lora_scale;
+    }
     std::string draft_vocab;   // --draft-vocab FILE: token ids of the drafter / MTP head vocabulary subset
     int draft_window = -1;     // --draft-window N: drafter attention window over the context (-1: the GGUF value, 0: whole context)
     int draft_retrieve = 0;    // --draft-retrieve C: C x 16 positions of the drafter window are far chunks it retrieves (one slot)
@@ -59,6 +86,7 @@ struct EngineOptions {
     // memory placement; the fit (Model) sets them when the device is short
     bool embed_host = false;   // token embeddings in host memory
     bool head_host = false;    // int8 LM head in host memory
+    bool gdn_state_f16 = false;  // --gdn-state f16: Gated DeltaNet recurrent state stored as FP16 (half the bytes, not exact)
     int gemm_rows = 0;         // prefill FP16 weight blocks of this many rows (0: whole matrices)
     int n_cpu_moe = 0;         // -ncmoe N: MoE expert weights of the first N layers in pinned host memory
                                //   (llama.cpp --n-cpu-moe parity; read over PCIe by the decode kernels)
@@ -75,7 +103,7 @@ struct EngineOptions {
     bool fit_lossy = true;  // -fitl off: refuse a load that needs another KV codec / context / prefill split (default: apply and announce)
     // parallel slots (tqserve --np): --slot-reserve MiB free per slot after loading, else the load refuses the --np and
     // names the largest that fits; --graph-cache N captured CUDA graphs kept (~12 MB each, least recently used evicted)
-    long slot_reserve_mb = 128;
+    long slot_reserve_mb = -1;  // -1: by drafter (fit_slot_reserve_mb: 128 with -md / --mtp, else 32)
     int graph_cache = 256;
     long graph_keep_mb = 384;  // a graph miss also evicts while less than this is free; the fit sets 0 under WSL
 

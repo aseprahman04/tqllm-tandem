@@ -5,11 +5,13 @@
 #include <cstdlib>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <stdexcept>
 #include <vector>
+#include <map>
+#include <mutex>
+#include <tuple>
 #include "gdn_seq_fast.cuh"
-// TQFN_* switches that won their A/Bs are on by default; set NAME=0 to turn one off
-static inline bool tqfn_default_on(const char * n) { const char * v = std::getenv(n); return !v || (v[0] && v[0] != '0'); }
 
 namespace tqllm_cuda {
 namespace {
@@ -39,11 +41,22 @@ __global__ void norm_k(const float * x, const float * gamma, float * out, int h,
         out[int64_t(row) * h + j] = __fmul_rn(__fmul_rn(src[j], inv), gamma[(row % c) * h + j]);
 }
 // norm_k with the BF16 image of its output (what f32_to_bf16 of `out` gives) for the BF16 projections that read it
+// a row of up to kNormKept values per thread stays in registers: its loads are issued together (the strided loop issued one
+// dependent load per value: 7.8 us for a 4 x 2560 decode row block on GB10) and the row is read once; same sums, same order
+constexpr int kNormKept = 16;
 __global__ void norm_bf16_k(const float * x, const float * gamma, float * out, __nv_bfloat16 * outb, int h, int c, float eps) {
-    const int row = blockIdx.x, tid = threadIdx.x;
+    const int row = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
     const float * src = x + int64_t(row) * h;
+    const bool kept = h <= kNormKept * nt;
+    float kv[kNormKept], gv[kNormKept];  // gamma is loaded with the row (its latency overlaps the reduction)
     float sum = 0.f;
-    for (int j = tid; j < h; j += blockDim.x) sum += src[j] * src[j];
+    if (kept) {
+#pragma unroll
+        for (int k = 0; k < kNormKept; ++k) { const int j = tid + nt * k; kv[k] = j < h ? src[j] : 0.f; gv[k] = j < h ? gamma[(row % c) * h + j] : 0.f; }
+#pragma unroll
+        for (int k = 0; k < kNormKept; ++k) if (tid + nt * k < h) sum += kv[k] * kv[k];
+    } else
+        for (int j = tid; j < h; j += nt) sum += src[j] * src[j];
     __shared__ float partial[256];
     partial[tid] = sum;
     __syncthreads();
@@ -52,7 +65,18 @@ __global__ void norm_bf16_k(const float * x, const float * gamma, float * out, _
         __syncthreads();
     }
     const float inv = rsqrtf(partial[0] / h + eps);
-    for (int j = tid; j < h; j += blockDim.x) {
+    if (kept) {
+#pragma unroll
+        for (int k = 0; k < kNormKept; ++k) {
+            const int j = tid + nt * k;
+            if (j < h) {
+                const float v = __fmul_rn(__fmul_rn(kv[k], inv), gv[k]);
+                out[int64_t(row) * h + j] = v; outb[int64_t(row) * h + j] = __float2bfloat16_rn(v);
+            }
+        }
+        return;
+    }
+    for (int j = tid; j < h; j += nt) {
         const float v = __fmul_rn(__fmul_rn(src[j], inv), gamma[(row % c) * h + j]);
         out[int64_t(row) * h + j] = v; outb[int64_t(row) * h + j] = __float2bfloat16_rn(v);
     }
@@ -181,6 +205,39 @@ __global__ void combine_norm_k(const float * residual, const float * block, cons
         normed[i] = __fmul_rn(__fmul_rn(combined[i], inv), gamma[stream * h + j]);
     }
 }
+// combine_k followed by norm_bf16_k in one launch (out of place): the combined row stays in registers (kNormKept per thread)
+// for its norm, the same values, sums and order as the two kernels
+__global__ void combine_norm_bf16_k(const float * residual, const float * block, const float * inject, const float * gamma,
+                                    float * combined, float * normed, __nv_bfloat16 * normb, int h, int c, float eps) {
+    const int row = blockIdx.x, token = row / c, stream = row % c, tid = threadIdx.x, nt = blockDim.x;
+    const float scatter = 2.f / (1.f + expf(-inject[token * c + stream] / c));
+    float kv[kNormKept], gv[kNormKept];  // gamma is loaded with the row (its latency overlaps the reduction)
+    float sum = 0.f;
+#pragma unroll
+    for (int k = 0; k < kNormKept; ++k) {
+        const int j = tid + nt * k;
+        kv[k] = j < h ? __fadd_rn(residual[int64_t(row) * h + j], __fmul_rn(block[int64_t(token) * h + j], scatter)) : 0.f;
+        gv[k] = j < h ? gamma[stream * h + j] : 0.f;
+    }
+#pragma unroll
+    for (int k = 0; k < kNormKept; ++k) if (tid + nt * k < h) { combined[int64_t(row) * h + tid + nt * k] = kv[k]; sum += kv[k] * kv[k]; }
+    __shared__ float partial[256];
+    partial[tid] = sum;
+    __syncthreads();
+    for (int stride = 128; stride; stride >>= 1) {
+        if (tid < stride) partial[tid] += partial[tid + stride];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(partial[0] / h + eps);
+#pragma unroll
+    for (int k = 0; k < kNormKept; ++k) {
+        const int j = tid + nt * k;
+        if (j < h) {
+            const float v = __fmul_rn(__fmul_rn(kv[k], inv), gv[k]);
+            normed[int64_t(row) * h + j] = v; normb[int64_t(row) * h + j] = __float2bfloat16_rn(v);
+        }
+    }
+}
 __global__ void ple_gate_k(const float * key, const float * query, float * gates, int h) {
     const int row = blockIdx.x, tid = threadIdx.x;
     float sum = 0.f;
@@ -210,33 +267,35 @@ __global__ void ple_broadcast_k(const float * value, const float * gates, float 
 }
 __device__ __forceinline__ float ldf(float v) { return v; }
 __device__ __forceinline__ float ldf(__half v) { return __half2float(v); }
-template<class T> __global__ void ple_conv_k(const T * x, const float * history, const float * kernel, float * out,
-                           int channels, int n, int taps, int dilation) {
+// the causal conv (threads [0, channels * n): silu of the taps over history + x) and the next history (the following
+// channels * hist threads) in one launch
+template<class T> __global__ void ple_conv_hist_k(const T * x, const float * history, const float * kernel, float * out, float * next,
+                                                  int channels, int n, int taps, int dilation, int hist) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= channels * n) return;
-    const int token = i / channels, channel = i % channels, hist = (taps - 1) * dilation;
-    float sum = 0.f;
-    for (int tap = 0; tap < taps; ++tap) {
-        const int position = token + tap * dilation;
-        const float value = position < hist ? history[int64_t(position) * channels + channel]
-                                            : ldf(x[int64_t(position - hist) * channels + channel]);
-        sum = __fadd_rn(sum, __fmul_rn(value, kernel[channel * taps + tap]));
+    if (i < channels * n) {
+        const int token = i / channels, channel = i % channels;
+        float sum = 0.f;
+        for (int tap = 0; tap < taps; ++tap) {
+            const int position = token + tap * dilation;
+            const float value = position < hist ? history[int64_t(position) * channels + channel]
+                                                : ldf(x[int64_t(position - hist) * channels + channel]);
+            sum = __fadd_rn(sum, __fmul_rn(value, kernel[channel * taps + tap]));
+        }
+        out[i] = sum / (1.f + expf(-sum));
+        return;
     }
-    out[i] = sum / (1.f + expf(-sum));
-}
-template<class T> __global__ void ple_history_k(const T * x, const float * history, float * next,
-                              int channels, int n, int hist) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= hist * channels) return;
-    const int position = n + i / channels, channel = i % channels;
-    next[i] = position < hist ? history[int64_t(position) * channels + channel]
+    const int k = i - channels * n;
+    if (k >= hist * channels) return;
+    const int position = n + k / channels, channel = k % channels;
+    next[k] = position < hist ? history[int64_t(position) * channels + channel]
                               : ldf(x[int64_t(position - hist) * channels + channel]);
 }
 __global__ void ple_apply_k(const float * hidden, const float * gated, const float * conv, float * out, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) out[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], conv[i]));
 }
-__global__ void fn_gdn_k(const float * qkv, const float * alpha, const float * beta,
+// not launched: the reference the TQFN_GDN_FAST kernels below reproduce bit for bit
+[[maybe_unused]] __global__ void fn_gdn_k(const float * qkv, const float * alpha, const float * beta,
                          const float * neg_a, const float * bias, const float * state, float * next,
                          float * out, int kh, int vh, int dim, int n, float eps, float * states = nullptr) {
     const int head = blockIdx.x, value = blockIdx.y * 4 + threadIdx.y, lane = threadIdx.x;
@@ -277,8 +336,18 @@ __global__ void fn_gdn_k(const float * qkv, const float * alpha, const float * b
 }
 // TQFN_GDN_FAST: the per-(token, key head) q/k normalisation and per-(token, head) gates are computed once instead of by
 // every value warp; the recurrence then runs the same float operations in the same order (bit-identical to fn_gdn_k).
-__global__ void fn_gdn_prep_k(const float * qkv, float * qk, int kh, int vh, int dim, float eps) {
+// per (token, key head) block: the q / k normalisation, and the gates [t][head][decay, beta] of the key head's vh / kh value heads
+__global__ void fn_gdn_prep_gates_k(const float * qkv, float * qk, const float * alpha, const float * beta, const float * neg_a,
+                                    const float * bias, float * gates, int kh, int vh, int dim, float eps) {
     const int t = blockIdx.x, key_head = blockIdx.y, lane = threadIdx.x, channels = (2 * kh + vh) * dim, pieces = dim / 32;
+    const int per = vh / kh;
+    for (int hd = key_head * per + lane; hd < (key_head + 1) * per; hd += 32) {
+        const int i = t * vh + hd, head = hd;
+        const float a = alpha[i] + bias[head];
+        const float softplus = fmaxf(a, 0.f) + log1pf(expf(-fabsf(a)));
+        gates[2 * i] = expf(neg_a[head] * softplus);
+        gates[2 * i + 1] = 1.f / (1.f + expf(-beta[i]));
+    }
     const float * row = qkv + int64_t(t) * channels;
     float q[8], k[8], qq = 0.f, kk = 0.f;
     for (int r = 0; r < pieces; ++r) {
@@ -295,21 +364,13 @@ __global__ void fn_gdn_prep_k(const float * qkv, float * qk, int kh, int vh, int
     float * qo = qk + (int64_t(t) * 2 * kh + key_head) * dim, * ko = qk + (int64_t(t) * 2 * kh + kh + key_head) * dim;
     for (int r = 0; r < pieces; ++r) { q[r] *= qscale; k[r] *= kscale; qo[r * 32 + lane] = q[r]; ko[r * 32 + lane] = k[r]; }
 }
-__global__ void fn_gdn_gates_k(const float * alpha, const float * beta, const float * neg_a, const float * bias, float * gates, int vh, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n * vh) return;
-    const int head = i % vh;
-    const float a = alpha[i] + bias[head];
-    const float softplus = fmaxf(a, 0.f) + log1pf(expf(-fabsf(a)));
-    gates[2 * i] = expf(neg_a[head] * softplus);
-    gates[2 * i + 1] = 1.f / (1.f + expf(-beta[i]));
-}
-template <int VPW>  // value columns per warp: independent chains for latency hiding, same per-column op order
-__global__ void fn_gdn_main_k(const float * qkv, const float * qk, const float * gates, const float * state, float * next,
-                              float * out, int kh, int vh, int dim, int n) {
+template <int VPW, int P = 0>  // value columns per warp: independent chains for latency hiding, same per-column op order; P > 0: dim = 32 P
+__device__ __forceinline__ void gdn_main_body(const float * qkv, const float * qk, const float * gates, const float * state, float * next,
+                                              float * out, int kh, int vh, int dim, int n) {
     const int head = blockIdx.x, value0 = (blockIdx.y * 4 + threadIdx.y) * VPW, lane = threadIdx.x;
     const int key_head = head % kh, channels = (2 * kh + vh) * dim;
     float column[VPW][8];
-    const int pieces = dim / 32;
+    const int pieces = P > 0 ? P : dim / 32;
     for (int v = 0; v < VPW; ++v) {
         const int64_t base = (int64_t(head) * dim + value0 + v) * dim;
         for (int r = 0; r < pieces; ++r) column[v][r] = state[base + r * 32 + lane];
@@ -335,11 +396,24 @@ __global__ void fn_gdn_main_k(const float * qkv, const float * qk, const float *
         for (int r = 0; r < pieces; ++r) next[base + r * 32 + lane] = column[v][r];
     }
 }
+template <int VPW, int P = 0>
+__global__ void fn_gdn_main_k(const float * qkv, const float * qk, const float * gates, const float * state, float * next,
+                              float * out, int kh, int vh, int dim, int n) {
+    gdn_main_body<VPW, P>(qkv, qk, gates, state, next, out, kh, vh, dim, n);
+}
+// several sequences in one launch (blockIdx.z = sequence): each runs fn_gdn_main_k's math on its own rows and state
+template <int VPW, int P = 0>
+__global__ void fn_gdn_main_multi_k(const float * qkv, const float * qk, const float * gates, const tqllm_cuda::GdnSeqs seqs,
+                                    float * out, int kh, int vh, int dim) {
+    const int q = blockIdx.z, off = seqs.off[q], channels = (2 * kh + vh) * dim;
+    gdn_main_body<VPW, P>(qkv + int64_t(off) * channels, qk + int64_t(off) * 2 * kh * dim, gates + int64_t(off) * 2 * vh,
+                       seqs.state[q], seqs.next[q], out + int64_t(off) * vh * dim, kh, vh, dim, seqs.n[q]);
+}
 // Key-head GDN prefill: the gated delta rule token by token over the whole sub-chunk, one block per (key head, 32 value columns) and
 // its VPK value heads (they share q and k); the state slice in registers (thread (c, rg): rows rg*32..+31 of column c),
 // q / k / v / gates staged 8 tokens at a time with cp.async, double-buffered. Design after Strata's gdn_rec_kh_kernel
 // (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors); own code on our layouts: state [head][value][key],
-// q and k from fn_gdn_prep_k (q carries 1 / sqrt(dim)), gates [t][head][decay, beta] from fn_gdn_gates_k.
+// q and k from fn_gdn_prep_gates_k (q carries 1 / sqrt(dim)), gates [t][head][decay, beta] from it too.
 namespace gdnkh {
 constexpr int S = 128, CB = 32, RG = 4, RPG = S / RG, TB = 8;
 __device__ __forceinline__ void cp16(void * d, const void * g) {
@@ -678,7 +752,7 @@ __global__ void __launch_bounds__(256) fn_gdn_seq_k(const float * qk, const floa
     for (int i = tid; i < VS * dim; i += blockDim.x) next[(int64_t(head) * dim + v0 + i / dim) * dim + i % dim] = S[(i / dim) * P + i % dim];
 }
 __global__ void fn_gated_rms_k(const float * x, const float * gate, const float * weight, float * out,
-                               int dim, float eps) {
+                               int dim, float eps, __half * outh = nullptr) {
     const int row = blockIdx.x, lane = threadIdx.x;
     float squared = 0.f;
     for (int i = lane; i < dim; i += 32) squared += x[int64_t(row) * dim + i] * x[int64_t(row) * dim + i];
@@ -686,7 +760,8 @@ __global__ void fn_gated_rms_k(const float * x, const float * gate, const float 
     const float inv = rsqrtf(squared / dim + eps);
     for (int i = lane; i < dim; i += 32) {
         const int64_t at = int64_t(row) * dim + i;
-        out[at] = __fmul_rn(__fmul_rn(__fmul_rn(x[at], inv), weight[i]), 1.f / (1.f + expf(-gate[at])));
+        const float v = __fmul_rn(__fmul_rn(__fmul_rn(x[at], inv), weight[i]), 1.f / (1.f + expf(-gate[at])));
+        out[at] = v; if (outh) outh[at] = __float2half_rn(v);
     }
 }
 // fn_gated_rms8_k writing the FP16 image of its output (what a conversion of the fp32 output gives) for the next projection
@@ -799,9 +874,11 @@ __global__ void fn_attention_k(const float * q, const __nv_bfloat16 * k, const _
         out[(int64_t(token) * heads + head) * dim + d] = value * inv;
     }
 }
-__global__ void fn_attention_gate_k(float * out, const float * qg, int dim, int count) {
+__global__ void fn_attention_gate_k(float * out, const float * qg, int dim, int count, __half * outh = nullptr) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) out[i] *= 1.f / (1.f + expf(-qg[(int64_t(i) / dim) * 2 * dim + dim + i % dim]));
+    if (i >= count) return;
+    const float v = out[i] * (1.f / (1.f + expf(-qg[(int64_t(i) / dim) * 2 * dim + dim + i % dim])));
+    out[i] = v; if (outh) outh[i] = __float2half_rn(v);
 }
 __global__ void fn_attention_gate_h_k(const float * in, const float * qg, __half * out, int dim, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -826,9 +903,9 @@ __global__ void fn_swiglu_bf16_h_groups_k(const __nv_bfloat16 * g, const __nv_bf
         }
     }
 }
-__global__ void fn_swiglu_f32_k(const float * g, const float * u, float * o, int64_t n) {
+__global__ void fn_swiglu_f32_k(const float * g, const float * u, float * o, int64_t n, __half * oh = nullptr) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i >= n) return;
-    const float a = g[i]; o[i] = a / (1.f + expf(-a)) * u[i];
+    const float a = g[i], v = a / (1.f + expf(-a)) * u[i]; o[i] = v; if (oh) oh[i] = __float2half_rn(v);
 }
 __global__ void fn_moe_combine_k(const __nv_bfloat16 * r, const float * w, const float * sh, const float * sw, float * o, int h, int k, int n) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i >= int64_t(n) * h) return;
@@ -838,12 +915,15 @@ __global__ void fn_moe_combine_k(const __nv_bfloat16 * r, const float * w, const
 }
 // fn_moe_combine_k then combine_k in place over the wide rows, one thread per (token, column) for all streams: the expert
 // sum is formed once and never stored (the same arithmetic as the two kernels)
+// ar / coef (optional, directional ablation): the FFN output loses coef[t] * ar (coef from fn_ablate_moe_coef)
 template<class R> __global__ void fn_moe_hc_combine_k(const __nv_bfloat16 * r, const float * w, const float * sh, const float * sw,
-                                                      const float * inject, R * wide, int h, int k, int c, int n) {
+                                                      const float * inject, R * wide, int h, int k, int c, int n,
+                                                      const float * ar, const float * coef) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i >= int64_t(n) * h) return;
     const int t = int(i / h), j = int(i % h); float v = 0.f;
     for (int e = 0; e < k; ++e) v += w[t * k + e] * __bfloat162float(r[(int64_t(t) * k + e) * h + j]);
-    const float fo = v + sw[t] * sh[i];
+    float fo = v + sw[t] * sh[i];
+    if (ar) fo = __fsub_rn(fo, __fmul_rn(coef[t], ar[j]));
     for (int stream = 0; stream < c; ++stream) {
         const float scatter = 2.f / (1.f + expf(-inject[t * c + stream] / c));
         const int64_t at = (int64_t(t) * c + stream) * h + j;
@@ -875,17 +955,14 @@ __global__ void fn_gemv_sum_k(const float * part, float * y, int rows, int split
 }
 // Split-K attention (flash decoding): block (head, token, split) scores keys [split*chunk, ...) with 8 warps, lanes over
 // dims (dim <= 256, multiple of 32); partials (max, sum, acc[dim]) are merged by fn_attention_merge_k.
-__global__ void fn_attention_split_k(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
-                                     int heads, int kvheads, int dim, int pos, int chunk, int splits) {
-    const int head = blockIdx.x, token = blockIdx.y, split = blockIdx.z, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int kh = head / (heads / kvheads), count = pos + token + 1;
+__device__ __forceinline__ void attention_split_body(const float * query, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * out,
+                                                     int kh, int kvheads, int dim, int count, int split, int chunk) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int begin = split * chunk, end = min(count, begin + chunk);
-    float * out = part + ((int64_t(token) * heads + head) * splits + split) * (dim + 2);
     extern __shared__ float sm[];  // scores[chunk] then acc[8][dim]
     float * scores = sm; float * acc = sm + chunk;
     __shared__ float red[8];
     if (begin >= end) { if (!tid) { out[dim] = -INFINITY; out[dim + 1] = 0.f; } return; }
-    const float * query = q + (int64_t(token) * heads + head) * dim;
     const float scale = 1.f / sqrtf(float(dim));
     for (int key = begin + warp; key < end; key += 8) {
         float dot = 0.f;
@@ -917,6 +994,32 @@ __global__ void fn_attention_split_k(const float * q, const __nv_bfloat16 * k, c
     __syncthreads();
     for (int d = tid; d < dim; d += blockDim.x) { float t = 0.f; for (int w = 0; w < 8; ++w) t += acc[w * dim + d]; out[d] = t; }
     if (!tid) { float t = 0.f; for (int w = 0; w < 8; ++w) t += red[w]; out[dim] = m; out[dim + 1] = t; }
+}
+__global__ void fn_attention_split_k(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
+                                     int heads, int kvheads, int dim, int pos, int chunk, int splits) {
+    const int head = blockIdx.x, token = blockIdx.y, split = blockIdx.z;
+    attention_split_body(q + (int64_t(token) * heads + head) * dim, k, v, part + ((int64_t(token) * heads + head) * splits + split) * (dim + 2),
+                         head / (heads / kvheads), kvheads, dim, pos + token + 1, split, chunk);
+}
+__device__ __forceinline__ int attn_seq_of(const AttnSeqs & s, int row) {
+    int q = 0;
+    while (q + 1 < s.count && row >= s.off[q + 1]) ++q;
+    return q;
+}
+// row = a token of the batch; its sequence's K/V and causal count. Splits past a sequence's own count write the empty
+// partial (-inf), which the merge skips: the same bits as fn_attention_split_k with that sequence's split count.
+__global__ void fn_attention_split_multi_k(const float * q, const AttnSeqs seqs, float * part, int heads, int kvheads, int dim,
+                                           int chunk, int splits) {
+    const int head = blockIdx.x, row = blockIdx.y, split = blockIdx.z, sq = attn_seq_of(seqs, row);
+    attention_split_body(q + (int64_t(row) * heads + head) * dim, seqs.k[sq], seqs.v[sq], part + ((int64_t(row) * heads + head) * splits + split) * (dim + 2),
+                         head / (heads / kvheads), kvheads, dim, seqs.pos[sq] + row - seqs.off[sq] + 1, split, chunk);
+}
+__global__ void fn_rope_table_multi_k(float2 * tab, const AttnSeqs seqs, int n, int rotary, float theta) {
+    const int half = rotary / 2, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * half) return;
+    const int row = i / half, pair = i % half, sq = attn_seq_of(seqs, row);
+    const double angle = double(seqs.pos[sq] + row - seqs.off[sq]) / pow(double(theta), double(2 * pair) / rotary);
+    tab[i] = make_float2(float(cos(angle)), float(sin(angle)));
 }
 __global__ void fn_attention_merge_k(const float * part, float * out, int heads, int dim, int splits) {
     const int head = blockIdx.x, token = blockIdx.y;
@@ -960,6 +1063,7 @@ template<int T> __global__ void fn_gemv_bf16_few_k(const __nv_bfloat16 * w, cons
     float sum[T];
     #pragma unroll
     for (int t = 0; t < T; ++t) sum[t] = 0.f;
+#pragma unroll 4  // several columns' weight loads in flight (one accumulation order per sum, as before)
     for (int v = threadIdx.x; v < cols / 8; v += blockDim.x) {
         const uint4 packed = wr[v];
         const __nv_bfloat16 * wv = reinterpret_cast<const __nv_bfloat16 *>(&packed);
@@ -996,6 +1100,7 @@ template<int R, int T, bool TF = false> __global__ void fn_gemv_bf16_tiles_k(con
     for (int r = 0; r < R; ++r)
         #pragma unroll
         for (int t = 0; t < T; ++t) sum[r][t] = 0.f;
+#pragma unroll 4  // several columns' weight loads in flight (one accumulation order per sum, as before)
     for (int v = threadIdx.x; v < cols / 8; v += blockDim.x) {
         float xs[T][8];
         #pragma unroll
@@ -1042,6 +1147,7 @@ template<int R, int T> __global__ void fn_gemv_bf16x_tiles_k(const __nv_bfloat16
     for (int r = 0; r < R; ++r)
         #pragma unroll
         for (int t = 0; t < T; ++t) sum[r][t] = 0.f;
+#pragma unroll 4  // several columns' weight loads in flight (one accumulation order per sum, as before)
     for (int v = threadIdx.x; v < cols / 8; v += blockDim.x) {
         float xs[T][8];
         #pragma unroll
@@ -1116,6 +1222,24 @@ template<int T> __global__ void fn_gemv_bf16_short_k(const __nv_bfloat16 * w, co
         if (live && !sub && t0 + t < tokens) y[int64_t(t) * rows + row] = sum[t];
     }
 }
+// DFlash2 target features: token t's residual [c][h] (stream-major) averaged over the c streams, BF16, row t at y + t * ys
+template <typename T>
+__global__ void hc_mean_bf16_k(const T * x, int n, int c, int h, __nv_bfloat16 * y, int64_t ys) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= int64_t(n) * h) return;
+    const int64_t t = i / h, d = i % h;
+    float s = 0.f;
+    for (int k = 0; k < c; ++k) s += float(x[(t * c + k) * h + d]);
+    y[t * ys + d] = __float2bfloat16_rn(s / float(c));
+}
+void hc_mean_bf16(const float * x, int n, int c, int h, __nv_bfloat16 * y, int64_t y_stride, cudaStream_t s) {
+    const int64_t count = int64_t(n) * h;
+    if (count) hc_mean_bf16_k<<<unsigned((count + 255) / 256), 256, 0, s>>>(x, n, c, h, y, y_stride);
+}
+void hc_mean_bf16(const __nv_bfloat16 * x, int n, int c, int h, __nv_bfloat16 * y, int64_t y_stride, cudaStream_t s) {
+    const int64_t count = int64_t(n) * h;
+    if (count) hc_mean_bf16_k<<<unsigned((count + 255) / 256), 256, 0, s>>>(x, n, c, h, y, y_stride);
+}
 void hc_init(const float * embedding, float * residual, int h, int c, int n, cudaStream_t s) {
     shape(h, c, n);
     if (!embedding || !residual) throw std::invalid_argument("HC init: null pointer");
@@ -1127,6 +1251,18 @@ void hc_combine_norm(const float * residual, const float * block, const float * 
     shape(h, c, n);
     if (!residual || !block || !inject || !gamma || !combined || !normed || !std::isfinite(eps) || eps <= 0.f) throw std::invalid_argument("HC combine+norm: invalid pointer or epsilon");
     combine_norm_k<<<c * n, 256, 0, s>>>(residual, block, inject, gamma, combined, normed, h, c, eps);
+}
+void hc_combine_norm_bf16(const float * residual, const float * block, const float * inject, const float * gamma, float * combined,
+                          float * normed, __nv_bfloat16 * normb, int h, int c, int n, float eps, cudaStream_t s) {
+    shape(h, c, n);
+    if (!residual || !block || !inject || !gamma || !combined || !normed || !normb || combined == residual || !std::isfinite(eps) || eps <= 0.f)
+        throw std::invalid_argument("HC combine+norm (BF16 image): invalid pointer or epsilon");
+    if (h > kNormKept * 256) {
+        hc_combine(residual, block, inject, combined, h, c, n, s);
+        hc_norm_bf16(combined, gamma, normed, normb, h, c, n, eps, s);
+        return;
+    }
+    combine_norm_bf16_k<<<c * n, 256, 0, s>>>(residual, block, inject, gamma, combined, normed, normb, h, c, eps);
 }
 void hc_norm(const float * x, const float * gamma, float * out, int h, int c, int n, float eps, cudaStream_t s) {
     shape(h, c, n);
@@ -1280,8 +1416,8 @@ void ple_conv(const float * x, const float * history, const float * kernel, floa
         next == out || out == x || out == history || out == kernel)
         throw std::invalid_argument("PLE convolution: invalid shape, pointer or aliased history");
     const int hist = int(hist64);
-    ple_conv_k<<<(int64_t(channels) * n + 255) / 256, 256, 0, s>>>(x, history, kernel, out, channels, n, taps, dilation);
-    ple_history_k<<<(int64_t(channels) * hist + 255) / 256, 256, 0, s>>>(x, history, next, channels, n, hist);
+    if (int64_t(channels) * (n + hist64) > std::numeric_limits<int>::max()) throw std::invalid_argument("convolution: too many rows for one launch");
+    ple_conv_hist_k<<<(int64_t(channels) * (n + hist) + 255) / 256, 256, 0, s>>>(x, history, kernel, out, next, channels, n, taps, dilation, hist);
 }
 void ple_conv(const __half * x, const float * history, const float * kernel, float * out, float * next,
                int channels, int n, int taps, int dilation, cudaStream_t s) {
@@ -1291,8 +1427,8 @@ void ple_conv(const __half * x, const float * history, const float * kernel, flo
         static_cast<const void *>(next) == x || next == kernel || next == out || static_cast<const void *>(out) == x || out == history || out == kernel)
         throw std::invalid_argument("convolution (fp16 input): invalid shape, pointer or aliased history");
     const int hist = int(hist64);
-    ple_conv_k<<<(int64_t(channels) * n + 255) / 256, 256, 0, s>>>(x, history, kernel, out, channels, n, taps, dilation);
-    ple_history_k<<<(int64_t(channels) * hist + 255) / 256, 256, 0, s>>>(x, history, next, channels, n, hist);
+    if (int64_t(channels) * (n + hist64) > std::numeric_limits<int>::max()) throw std::invalid_argument("convolution: too many rows for one launch");
+    ple_conv_hist_k<<<(int64_t(channels) * (n + hist) + 255) / 256, 256, 0, s>>>(x, history, kernel, out, next, channels, n, taps, dilation, hist);
 }
 void ple_apply(const float * hidden, const float * gated, const float * conv, float * out, int count, cudaStream_t s) {
     if (count <= 0 || !hidden || !gated || !conv || !out) throw std::invalid_argument("PLE apply: invalid shape or pointer");
@@ -1342,8 +1478,7 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
         const size_t need = size_t(n) * 2 * kh * dim + size_t(n) * vh * 2;
         if (need > cap && !gdn_ws_grow(work, cap, need, s)) throw std::runtime_error("Flash-Next GDN: workspace allocation failed");
         float * qk = work, * gates = work + size_t(n) * 2 * kh * dim;
-        fn_gdn_prep_k<<<dim3(n, kh), 32, 0, s>>>(qkv, qk, kh, vh, dim, eps);
-        fn_gdn_gates_k<<<(n * vh + 127) / 128, 128, 0, s>>>(alpha, beta, neg_a, bias, gates, vh, n);
+        fn_gdn_prep_gates_k<<<dim3(n, kh), 32, 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, eps);
         // the key-head kernel (fn_gdn_kh_k) for prefills of 64+ tokens at the Flash-Next shape (dim 128,
         // 3 value heads per key head): one launch walks the sub-chunk with the state in registers
         if (g_gdn_kh > 0 && n >= 64 && dim == 128 && vh == 3 * kh) {
@@ -1393,14 +1528,54 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
         // stall on load latency with 192 blocks, so 2 (<= 4 tokens) / 4: GB10 4 tokens 79.5 -> 61.7 us, 8 tokens 117.8 -> 90.7
         static const bool unified = [] { int dev = 0, on = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&on, cudaDevAttrIntegrated, dev) == cudaSuccess && on; }();
         const int vpw = g_gdn_vpw ? g_gdn_vpw : !unified ? 8 : n <= 4 ? 2 : 4;
-        if (dim % 32 == 0 && vpw == 2) fn_gdn_main_k<2><<<dim3(vh, dim / 8), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n);
-        else if (dim % 32 == 0 && vpw == 4) fn_gdn_main_k<4><<<dim3(vh, dim / 16), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n);
-        else if (dim % 32 == 0) fn_gdn_main_k<8><<<dim3(vh, dim / 32), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n);
-        else fn_gdn_main_k<1><<<dim3(vh, dim / 4), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n);
+        auto go = [&](auto pc) {  // P = dim / 32 at compile time for dim 128 (as fn_gdn_multi)
+            constexpr int P = decltype(pc)::value;
+            if (vpw == 2) fn_gdn_main_k<2, P><<<dim3(vh, dim / 8), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n);
+            else if (vpw == 4) fn_gdn_main_k<4, P><<<dim3(vh, dim / 16), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n);
+            else if (vpw == 8) fn_gdn_main_k<8, P><<<dim3(vh, dim / 32), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n);
+            else fn_gdn_main_k<1, P><<<dim3(vh, dim / 4), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n);
+        };
+        if (dim == 128) go(std::integral_constant<int, 4>{}); else go(std::integral_constant<int, 0>{});
     }
 }
+void fn_gdn_prep_gates(const float * qkv, const float * alpha, const float * beta, const float * neg_a, const float * bias, float * qk,
+                       float * gates, int kh, int vh, int dim, int n, float eps, cudaStream_t s) {
+    if (kh <= 0 || vh <= 0 || vh % kh || dim < 32 || dim > 256 || dim % 32 || n <= 0 || !qkv || !alpha || !beta || !neg_a || !bias || !qk || !gates)
+        throw std::invalid_argument("Flash-Next GDN prep: invalid shape or pointer");
+    fn_gdn_prep_gates_k<<<dim3(n, kh), 32, 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, eps);
+}
 void fn_gdn_set_kh(int on) { g_gdn_kh = on; }
-void fn_gdn_set_vpw(int v) { g_gdn_vpw = v == 2 || v == 4 || v == 8 ? v : 0; }
+void fn_gdn_multi(const float * qkv, const float * alpha, const float * beta, const float * neg_a, const float * bias,
+                  const GdnSeqs & seqs, float * out, int kh, int vh, int dim, float eps, cudaStream_t s) {
+    int rows = 0, nmax = 0;
+    for (int q = 0; q < seqs.count; ++q) {
+        if (seqs.n[q] <= 0 || seqs.off[q] != rows || !seqs.state[q] || !seqs.next[q] || seqs.state[q] == seqs.next[q])
+            throw std::invalid_argument("Flash-Next GDN (multi): sequences must be contiguous, non-empty, with distinct states");
+        rows += seqs.n[q]; nmax = std::max(nmax, seqs.n[q]);
+    }
+    if (seqs.count <= 0 || seqs.count > GdnSeqs::kMax || kh <= 0 || vh <= 0 || vh % kh || dim < 32 || dim > 256 || dim % 32 ||
+        vh > 65535 || (int64_t(2) * kh + vh) * dim * rows > std::numeric_limits<int>::max() || !std::isfinite(eps) || eps <= 0.f ||
+        !qkv || !alpha || !beta || !neg_a || !bias || !out)
+        throw std::invalid_argument("Flash-Next GDN (multi): invalid shape, pointer or epsilon");
+    float *& work = g_gdn_ws.work; size_t & cap = g_gdn_ws.cap;
+    const size_t need = size_t(rows) * 2 * kh * dim + size_t(rows) * vh * 2;
+    if (need > cap && !gdn_ws_grow(work, cap, need, s)) throw std::runtime_error("Flash-Next GDN: workspace allocation failed");
+    float * qk = work, * gates = work + size_t(rows) * 2 * kh * dim;
+    // the row-wise prep and gates once for all rows (per row the same math as per sequence)
+    fn_gdn_prep_gates_k<<<dim3(rows, kh), 32, 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, eps);
+    static const bool unified = [] { int dev = 0, on = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&on, cudaDevAttrIntegrated, dev) == cudaSuccess && on; }();
+    const int vpw = g_gdn_vpw ? g_gdn_vpw : !unified ? 8 : nmax <= 4 ? 2 : 4;
+    const unsigned z = unsigned(seqs.count);
+    auto go = [&](auto pc) {  // P = dim / 32 at compile time for Flash-Next's dim 128 (same ops, fewer guarded steps)
+        constexpr int P = decltype(pc)::value;
+        if (vpw == 1) fn_gdn_main_multi_k<1, P><<<dim3(vh, dim / 4, z), dim3(32, 4), 0, s>>>(qkv, qk, gates, seqs, out, kh, vh, dim);
+        else if (vpw == 2) fn_gdn_main_multi_k<2, P><<<dim3(vh, dim / 8, z), dim3(32, 4), 0, s>>>(qkv, qk, gates, seqs, out, kh, vh, dim);
+        else if (vpw == 4) fn_gdn_main_multi_k<4, P><<<dim3(vh, dim / 16, z), dim3(32, 4), 0, s>>>(qkv, qk, gates, seqs, out, kh, vh, dim);
+        else fn_gdn_main_multi_k<8, P><<<dim3(vh, dim / 32, z), dim3(32, 4), 0, s>>>(qkv, qk, gates, seqs, out, kh, vh, dim);
+    };
+    if (dim == 128) go(std::integral_constant<int, 4>{}); else go(std::integral_constant<int, 0>{});
+}
+void fn_gdn_set_vpw(int v) { g_gdn_vpw = v == 1 || v == 2 || v == 4 || v == 8 ? v : 0; }
 __global__ void h_to_f32_k(const __half * x, float * y, int64_t n) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i < n) y[i] = __half2float(x[i]);
 }
@@ -1408,12 +1583,40 @@ void h_to_f32(const __half * x, float * y, int64_t n, cudaStream_t s) {
     if (n > 0) h_to_f32_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(x, y, n);
 }
 void fn_gated_rms(const float * x, const float * gate, const float * weight, float * out,
-                  int heads, int dim, int n, float eps, cudaStream_t s) {
+                  int heads, int dim, int n, float eps, cudaStream_t s, __half * out_h) {
     if (heads <= 0 || dim <= 0 || n <= 0 || int64_t(heads) * dim > std::numeric_limits<int>::max() / n ||
         !std::isfinite(eps) || eps <= 0.f || !x || !gate || !weight || !out || out == weight)
         throw std::invalid_argument("Flash-Next gated RMS: invalid shape, pointer or epsilon");
+    if (n >= 64 && out_h) throw std::invalid_argument("Flash-Next gated RMS: the FP16 image is for decode blocks (< 64 rows)");
     if (n >= 64) { fn_gated_rms8_k<<<(heads * n + 7) / 8, 256, 0, s>>>(x, gate, weight, out, heads * n, dim, eps); return; }
-    fn_gated_rms_k<<<heads * n, 32, 0, s>>>(x, gate, weight, out, dim, eps);
+    fn_gated_rms_k<<<heads * n, 32, 0, s>>>(x, gate, weight, out, dim, eps, out_h);
+}
+static bool g_rope_positions = true;
+void fn_set_rope_positions(bool on) { g_rope_positions = on; }
+// decode / verify blocks read their cosine / sine here instead of an FP64 pow / cos / sin per element (14-18 us per call on
+// GB10, FP64 at 1/64 rate; 36 calls per Flash-Next decode step); 8 bytes x rotary / 2 per position (128K positions: 32 MB
+// at rotary 64), grown to at least twice its size when a position outside a capture passes its end
+const float2 * fn_rope_positions(int64_t last, int rot, float theta, cudaStream_t s) {
+    if (!g_rope_positions || last < 0 || rot < 2 || rot % 2 || !std::isfinite(theta) || theta <= 0.f) return nullptr;
+    struct Table { float2 * p = nullptr; int64_t positions = 0; };
+    static std::mutex mu; static std::map<std::tuple<int, int, float>, Table> tables;
+    int dev = 0; if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+    const std::lock_guard<std::mutex> lock(mu);
+    Table & t = tables[{dev, rot, theta}];
+    if (last < t.positions) return t.p;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) { cudaGetLastError(); return nullptr; }
+    const int half = rot / 2;
+    constexpr int64_t kStep = 8192;
+    const int64_t want = (std::max(last + 1, 2 * t.positions) + kStep - 1) / kStep * kStep;
+    if (want * half > std::numeric_limits<int>::max()) return nullptr;
+    float2 * p = nullptr;
+    if (cudaMalloc(&p, size_t(want) * half * sizeof(float2)) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+    fn_rope_table_k<<<unsigned((want * half + 255) / 256), 256, 0, s>>>(p, int(want), 0, rot, theta);
+    if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("RoPE position table: launch failed");
+    if (t.p) { cudaDeviceSynchronize(); cudaFree(t.p); }
+    t.p = p; t.positions = want;
+    return p;
 }
 void fn_norm_rope(const float * x, const float * weight, float * out, int heads, int dim,
                   int n, int pos, int rot, float theta, float eps, bool interleaved, cudaStream_t s) {
@@ -1431,6 +1634,10 @@ void fn_norm_rope(const float * x, const float * weight, float * out, int heads,
             return;
         }
         cudaGetLastError();
+    } else if (const float2 * tab = fn_rope_positions(int64_t(pos) + n - 1, rot, theta, s)) {
+        const int rows = heads * n;
+        fn_norm_rope_tab_k<<<(rows + 7) / 8, 256, 0, s>>>(x, weight, out, tab + size_t(pos) * (rot / 2), rows, heads, dim, rot, eps, interleaved ? 2 : 1);
+        return;
     }
     fn_norm_rope_k<<<heads * n, 32, 0, s>>>(x, weight, out, heads, dim, pos, rot, theta, eps, interleaved ? 2 : 1);
 }
@@ -1464,6 +1671,47 @@ void fn_dense_attention(const float * q, const __nv_bfloat16 * k, const __nv_bfl
     }
     fn_attention_k<<<dim3(heads, n), 128, (pos + n) * sizeof(float), s>>>(q, k, v, out, heads, kvheads, dim, pos);
 }
+static int attn_seqs_rows(const AttnSeqs & seqs, bool need_kv) {
+    int rows = 0;
+    if (seqs.count <= 0 || seqs.count > AttnSeqs::kMax) throw std::invalid_argument("Flash-Next attention (multi): 1..32 sequences");
+    for (int q = 0; q < seqs.count; ++q) {
+        if (seqs.off[q] != rows || seqs.n[q] <= 0 || seqs.pos[q] < 0 || int64_t(seqs.pos[q]) + seqs.n[q] > (1 << 20) ||
+            (need_kv && (!seqs.k[q] || !seqs.v[q])))
+            throw std::invalid_argument("Flash-Next attention (multi): sequences must be contiguous, non-empty, with K/V");
+        rows += seqs.n[q];
+    }
+    return rows;
+}
+static int attn_seqs_splits(const AttnSeqs & seqs) {
+    int splits = 1;
+    for (int q = 0; q < seqs.count; ++q) splits = std::max(splits, (seqs.pos[q] + seqs.n[q] + 127) / 128);
+    return splits;
+}
+void fn_rope_table_multi(float2 * table, const AttnSeqs & seqs, int rot, float theta, cudaStream_t s) {
+    const int n = attn_seqs_rows(seqs, false);
+    if (rot < 2 || rot % 2 || !std::isfinite(theta) || theta <= 0.f || !table) throw std::invalid_argument("Flash-Next RoPE table (multi): invalid rotary or pointer");
+    fn_rope_table_multi_k<<<(n * (rot / 2) + 255) / 256, 256, 0, s>>>(table, seqs, n, rot, theta);
+}
+void fn_norm_rope_table(const float * x, const float * weight, float * out, const float2 * table, int heads, int dim, int n,
+                        int rot, float eps, bool interleaved, cudaStream_t s) {
+    if (heads <= 0 || dim <= 0 || n <= 0 || int64_t(heads) * dim > std::numeric_limits<int>::max() / n || rot < 2 || rot > dim || rot % 2 ||
+        !std::isfinite(eps) || eps <= 0.f || !x || !weight || !out || !table || out == x || out == weight)
+        throw std::invalid_argument("Flash-Next norm/RoPE (table): invalid shape, pointer or epsilon");
+    const int rows = heads * n;
+    fn_norm_rope_tab_k<<<(rows + 7) / 8, 256, 0, s>>>(x, weight, out, table, rows, heads, dim, rot, eps, interleaved ? 2 : 1);
+}
+size_t fn_dense_attention_multi_workspace(int heads, int dim, const AttnSeqs & seqs) {
+    return size_t(attn_seqs_rows(seqs, false)) * heads * attn_seqs_splits(seqs) * (dim + 2);
+}
+void fn_dense_attention_multi(const float * q, const AttnSeqs & seqs, float * out, int heads, int kvheads, int dim, float * workspace, cudaStream_t s) {
+    const int n = attn_seqs_rows(seqs, true);
+    if (heads <= 0 || heads > 65535 || kvheads <= 0 || heads % kvheads || dim <= 0 || dim > 256 || dim % 32 || n > 65535 ||
+        !q || !out || !workspace || out == q)
+        throw std::invalid_argument("Flash-Next dense attention (multi): invalid shape or pointer");
+    const int chunk = 128, splits = attn_seqs_splits(seqs);
+    fn_attention_split_multi_k<<<dim3(heads, n, splits), 256, (chunk + 8 * dim) * sizeof(float), s>>>(q, seqs, workspace, heads, kvheads, dim, chunk, splits);
+    fn_attention_merge_k<<<dim3(heads, n), 128, 0, s>>>(workspace, out, heads, dim, splits);
+}
 void fn_attention_gate_h(const float * in, const float * qg, __half * out, int heads, int dim, int n, cudaStream_t s) {
     if (heads <= 0 || dim <= 0 || n <= 0 || int64_t(heads) * dim > std::numeric_limits<int>::max() / n || !in || !qg || !out)
         throw std::invalid_argument("Flash-Next attention gate (fp16): invalid shape or pointer");
@@ -1482,11 +1730,11 @@ void fn_gated_rms_h(const float * x, const __half * gate, const float * weight, 
         throw std::invalid_argument("Flash-Next gated RMS (fp16 gate): invalid shape, pointer or epsilon");
     fn_gated_rms8_h_k<<<(heads * n + 7) / 8, 256, 0, s>>>(x, gate, weight, out, heads * n, dim, eps);
 }
-void fn_attention_gate(float * out, const float * qg, int heads, int dim, int n, cudaStream_t s) {
+void fn_attention_gate(float * out, const float * qg, int heads, int dim, int n, cudaStream_t s, __half * out_h) {
     if (heads <= 0 || dim <= 0 || n <= 0 || int64_t(heads) * dim > std::numeric_limits<int>::max() / n || !out || !qg || out == qg)
         throw std::invalid_argument("Flash-Next attention gate: invalid shape or pointer");
     const int count = heads * dim * n;
-    fn_attention_gate_k<<<(int64_t(count) + 255) / 256, 256, 0, s>>>(out, qg, dim, count);
+    fn_attention_gate_k<<<(int64_t(count) + 255) / 256, 256, 0, s>>>(out, qg, dim, count, out_h);
 }
 void fn_swiglu_bf16_h(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * o, int64_t n, cudaStream_t s) {
     if (n <= 0 || !g || !u || !o) throw std::invalid_argument("Flash-Next swiglu: invalid shape or pointer");
@@ -1498,19 +1746,72 @@ void fn_swiglu_bf16_h_groups(const __nv_bfloat16 * g, const __nv_bfloat16 * u, _
         throw std::invalid_argument("Flash-Next grouped swiglu: invalid shape or pointer");
     fn_swiglu_bf16_h_groups_k<<<dim3(unsigned(std::min(capacity, 64)), unsigned(slots)), 256, 0, s>>>(g, u, o, counts, groups, capacity, ff);
 }
-void fn_swiglu_f32(const float * g, const float * u, float * o, int64_t n, cudaStream_t s) {
+void fn_swiglu_f32(const float * g, const float * u, float * o, int64_t n, cudaStream_t s, __half * o_h) {
     if (n <= 0 || !g || !u || !o) throw std::invalid_argument("Flash-Next swiglu: invalid shape or pointer");
-    fn_swiglu_f32_k<<<(n + 255) / 256, 256, 0, s>>>(g, u, o, n);
+    fn_swiglu_f32_k<<<(n + 255) / 256, 256, 0, s>>>(g, u, o, n, o_h);
 }
 template<class R> static void moe_hc_combine_run(const __nv_bfloat16 * r, const float * w, const float * sh, const float * sw, const float * inject, R * wide,
-                                                 int h, int k, int c, int n, cudaStream_t s) {
+                                                 int h, int k, int c, int n, cudaStream_t s, const float * ar, const float * coef) {
     if (h <= 0 || k <= 0 || c <= 0 || n <= 0 || !r || !w || !sh || !sw || !inject || !wide) throw std::invalid_argument("Flash-Next moe + hc combine: invalid shape or pointer");
-    fn_moe_hc_combine_k<<<(int64_t(n) * h + 255) / 256, 256, 0, s>>>(r, w, sh, sw, inject, wide, h, k, c, n);
+    fn_moe_hc_combine_k<<<(int64_t(n) * h + 255) / 256, 256, 0, s>>>(r, w, sh, sw, inject, wide, h, k, c, n, ar, coef);
 }
 void fn_moe_hc_combine(const __nv_bfloat16 * r, const float * w, const float * sh, const float * sw, const float * inject, float * wide,
-                       int h, int k, int c, int n, cudaStream_t s) { moe_hc_combine_run(r, w, sh, sw, inject, wide, h, k, c, n, s); }
+                       int h, int k, int c, int n, cudaStream_t s, const float * ar, const float * coef) { moe_hc_combine_run(r, w, sh, sw, inject, wide, h, k, c, n, s, ar, coef); }
 void fn_moe_hc_combine(const __nv_bfloat16 * r, const float * w, const float * sh, const float * sw, const float * inject, __nv_bfloat16 * wide,
-                       int h, int k, int c, int n, cudaStream_t s) { moe_hc_combine_run(r, w, sh, sw, inject, wide, h, k, c, n, s); }
+                       int h, int k, int c, int n, cudaStream_t s, const float * ar, const float * coef) { moe_hc_combine_run(r, w, sh, sw, inject, wide, h, k, c, n, s, ar, coef); }
+// Directional ablation (--ablate): one block of 256 threads per row, x -= weight * sum_k (x . d_k) d_k over ndirs
+// (1..4) orthonormal directions [ndirs][h]; the dots reduce in a fixed order (deterministic)
+template<class R> __global__ void fn_ablate_rows_k(R * x, const float * dir, float weight, int h, int ndirs) {
+    R * row = x + int64_t(blockIdx.x) * h;
+    float sum[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int j = threadIdx.x; j < h; j += blockDim.x) {
+        const float v = rdf(row[j]);
+        for (int k = 0; k < ndirs; ++k) sum[k] += v * dir[int64_t(k) * h + j];
+    }
+    __shared__ float part[4][256];
+    __shared__ float coef[4];
+    for (int k = 0; k < ndirs; ++k) part[k][threadIdx.x] = sum[k];
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if (threadIdx.x < o) for (int k = 0; k < ndirs; ++k) part[k][threadIdx.x] += part[k][threadIdx.x + o];
+        __syncthreads();
+    }
+    if (threadIdx.x < ndirs) coef[threadIdx.x] = weight * part[threadIdx.x][0];
+    __syncthreads();
+    for (int j = threadIdx.x; j < h; j += blockDim.x) {
+        float v = rdf(row[j]);
+        for (int k = 0; k < ndirs; ++k) v = __fsub_rn(v, __fmul_rn(coef[k], dir[int64_t(k) * h + j]));
+        row[j] = wr<R>(v);
+    }
+}
+void fn_ablate_rows(float * x, const float * dir, float weight, int h, int n, cudaStream_t s, int ndirs) {
+    if (h <= 0 || n <= 0 || ndirs <= 0 || ndirs > 4 || !x || !dir) throw std::invalid_argument("Flash-Next ablation: invalid shape or pointer");
+    fn_ablate_rows_k<<<n, 256, 0, s>>>(x, dir, weight, h, ndirs);
+}
+void fn_ablate_rows(__nv_bfloat16 * x, const float * dir, float weight, int h, int n, cudaStream_t s, int ndirs) {
+    if (h <= 0 || n <= 0 || ndirs <= 0 || ndirs > 4 || !x || !dir) throw std::invalid_argument("Flash-Next ablation: invalid shape or pointer");
+    fn_ablate_rows_k<<<n, 256, 0, s>>>(x, dir, weight, h, ndirs);
+}
+// coef[t] = weight * (fo[t] . dir) with fo[t] the FFN output fn_moe_hc_combine_k forms (same per-column arithmetic)
+__global__ void fn_ablate_moe_coef_k(const __nv_bfloat16 * r, const float * w, const float * sh, const float * sw, const float * dir,
+                                     float weight, float * coef, int h, int k) {
+    const int t = blockIdx.x;
+    float sum = 0.f;
+    for (int j = threadIdx.x; j < h; j += blockDim.x) {
+        float v = 0.f;
+        for (int e = 0; e < k; ++e) v += w[t * k + e] * __bfloat162float(r[(int64_t(t) * k + e) * h + j]);
+        sum += (v + sw[t] * sh[int64_t(t) * h + j]) * dir[j];
+    }
+    __shared__ float part[256];
+    part[threadIdx.x] = sum; __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) { if (threadIdx.x < o) part[threadIdx.x] += part[threadIdx.x + o]; __syncthreads(); }
+    if (threadIdx.x == 0) coef[t] = weight * part[0];
+}
+void fn_ablate_moe_coef(const __nv_bfloat16 * r, const float * w, const float * sh, const float * sw, const float * dir, float weight,
+                        float * coef, int h, int k, int n, cudaStream_t s) {
+    if (h <= 0 || k <= 0 || n <= 0 || !r || !w || !sh || !sw || !dir || !coef) throw std::invalid_argument("Flash-Next ablation coef: invalid shape or pointer");
+    fn_ablate_moe_coef_k<<<n, 256, 0, s>>>(r, w, sh, sw, dir, weight, coef, h, k);
+}
 void fn_moe_combine(const __nv_bfloat16 * r, const float * w, const float * sh, const float * sw, float * o, int h, int k, int n, cudaStream_t s) {
     if (h <= 0 || k <= 0 || n <= 0 || !r || !w || !sh || !sw || !o) throw std::invalid_argument("Flash-Next moe combine: invalid shape or pointer");
     fn_moe_combine_k<<<(int64_t(n) * h + 255) / 256, 256, 0, s>>>(r, w, sh, sw, o, h, k, n);
@@ -1523,10 +1824,26 @@ void fn_gemv_bf16(const __nv_bfloat16 * w, const float * x, float * y, int rows,
 // Several row-blocks of bf16 weights against the same few-token input in one launch (router + shared gate of this and
 // the next layer). Each row is computed exactly as fn_gemv_bf16_few_k (same threads, same order); outputs go to
 // y[s] + t * ld[s] + row.
+// The segment of a block and its pointers without indexing the parameter struct by a register: g.w[seg] with a computed
+// seg made every thread copy the whole GemvSegs to local memory (the segmented launches ran ~2x slower than
+// fn_gemv_bf16_tiles_k on the same rows). R rows per block: a segment owns ceil(rows / R) consecutive blocks.
+struct SegPick { const __nv_bfloat16 * w; float * y; int64_t ld; int rows, base_block; };
+template<int R> __device__ __forceinline__ SegPick seg_pick(const GemvSegs & g) {
+    SegPick p{g.w[0], g.y[0], g.ld[0], g.start[1] - g.start[0], 0};
+    int base = (g.start[1] - g.start[0] + R - 1) / R;
+#pragma unroll
+    for (int s = 1; s < kGemvSegs; ++s) {
+        if (s < g.n && int(blockIdx.x) >= base) {
+            p = SegPick{g.w[s], g.y[s], g.ld[s], g.start[s + 1] - g.start[s], base};
+            base += (g.start[s + 1] - g.start[s] + R - 1) / R;
+        }
+    }
+    return p;
+}
 template<int T> __global__ void fn_gemv_bf16_seg_k(GemvSegs g, const float * x, int cols) {
-    int seg = 0; while (seg + 1 < g.n && int(blockIdx.x) >= g.start[seg + 1]) ++seg;
-    const int row = blockIdx.x - g.start[seg], lane = threadIdx.x & 31, warp = threadIdx.x / 32;
-    const uint4 * wr = reinterpret_cast<const uint4 *>(g.w[seg] + int64_t(row) * cols);
+    const SegPick sp = seg_pick<1>(g);
+    const int row = int(blockIdx.x) - sp.base_block, lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    const uint4 * wr = reinterpret_cast<const uint4 *>(sp.w + int64_t(row) * cols);
     float sum[T];
     #pragma unroll
     for (int t = 0; t < T; ++t) sum[t] = 0.f;
@@ -1551,7 +1868,7 @@ template<int T> __global__ void fn_gemv_bf16_seg_k(GemvSegs g, const float * x, 
     if (threadIdx.x < T) {
         float r = 0.f;
         for (int k = 0; k < int(blockDim.x / 32); ++k) r += part[threadIdx.x][k];
-        g.y[seg][int64_t(threadIdx.x) * g.ld[seg] + row] = r;
+        sp.y[int64_t(threadIdx.x) * sp.ld + row] = r;
     }
 }
 // R rows of one segment per block (fn_gemv_bf16_seg_k with the tiles kernel's idea): x is read once per R rows instead of
@@ -1559,19 +1876,15 @@ template<int T> __global__ void fn_gemv_bf16_seg_k(GemvSegs g, const float * x, 
 // earlier segments; rows past the segment's end are clamped and never written. Each (row, token) sum keeps seg_k's order
 // (same threads, same columns per thread, same reductions), so the output is bit-identical.
 template<int R, int T> __global__ void fn_gemv_bf16_seg_rows_k(GemvSegs g, const float * x, int cols) {
-    int seg = 0, base = 0;
-    for (int s = 0; s < g.n; ++s) {  // g.start has n + 1 entries, so the last segment maps like the others
-        const int nb = (g.start[s + 1] - g.start[s] + R - 1) / R;
-        if (int(blockIdx.x) < base + nb) { seg = s; break; }
-        base += nb;
-    }
-    const int rows = g.start[seg + 1] - g.start[seg], row0 = (int(blockIdx.x) - base) * R;
+    const SegPick sp = seg_pick<R>(g);
+    const int rows = sp.rows, row0 = (int(blockIdx.x) - sp.base_block) * R;
     const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
     float sum[R][T];
     #pragma unroll
     for (int r = 0; r < R; ++r)
         #pragma unroll
         for (int t = 0; t < T; ++t) sum[r][t] = 0.f;
+#pragma unroll 4  // several columns' weight loads in flight (one accumulation order per sum, as before)
     for (int v = threadIdx.x; v < cols / 8; v += blockDim.x) {
         float xs[T][8];
         #pragma unroll
@@ -1581,7 +1894,7 @@ template<int R, int T> __global__ void fn_gemv_bf16_seg_rows_k(GemvSegs g, const
         }
         #pragma unroll
         for (int r = 0; r < R; ++r) {
-            const uint4 packed = reinterpret_cast<const uint4 *>(g.w[seg] + int64_t(min(row0 + r, rows - 1)) * cols)[v];
+            const uint4 packed = reinterpret_cast<const uint4 *>(sp.w + int64_t(min(row0 + r, rows - 1)) * cols)[v];
             const __nv_bfloat16 * wv = reinterpret_cast<const __nv_bfloat16 *>(&packed);
             #pragma unroll
             for (int t = 0; t < T; ++t)
@@ -1604,7 +1917,7 @@ template<int R, int T> __global__ void fn_gemv_bf16_seg_rows_k(GemvSegs g, const
         if (row0 + r >= rows) continue;
         float s = 0.f;
         for (int k = 0; k < int(blockDim.x / 32); ++k) s += part[i][k];
-        g.y[seg][int64_t(t) * g.ld[seg] + row0 + r] = s;
+        sp.y[int64_t(t) * sp.ld + row0 + r] = s;
     }
 }
 // up to 8 tokens per launch: a verify block (5 drafts + 1) reads each weight row once (with chunks of 4 it read it twice);
@@ -1829,6 +2142,29 @@ void fn_gemv_bf16_tokens(const __nv_bfloat16 * w, const float * x, float * y, in
         else bf16_by_tokens<MultiL>(k, unsigned(blocks), warps * 32, s, w, xt, yt, rows, cols, int64_t(rows));
     }
 }
+template <int R> static void bx_rows_by_tokens(int k, unsigned g, int thr, cudaStream_t s, const __nv_bfloat16 * w, const __nv_bfloat16 * xb,
+                                               float * y, int rows, int cols) {
+    switch (k) {
+    case 1: fn_gemv_bf16x_tiles_k<R, 1><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 1, rows); break; case 2: fn_gemv_bf16x_tiles_k<R, 2><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 2, rows); break;
+    case 3: fn_gemv_bf16x_tiles_k<R, 3><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 3, rows); break; case 4: fn_gemv_bf16x_tiles_k<R, 4><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 4, rows); break;
+    case 5: fn_gemv_bf16x_tiles_k<R, 5><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 5, rows); break; case 6: fn_gemv_bf16x_tiles_k<R, 6><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 6, rows); break;
+    case 7: fn_gemv_bf16x_tiles_k<R, 7><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 7, rows); break; default: fn_gemv_bf16x_tiles_k<R, 8><<<g, thr, 0, s>>>(w, xb, y, rows, cols, 8, rows); break;
+    }
+}
+// R: half of fn_gemv_bf16_tokens' rows per block (x is half the bytes; GB10 hyper-connection down 320 x 10240, 3-6 tokens
+// 32-37 -> 29.5-30.5 us with cold weights); R does not change the bits
+bool fn_gemv_bf16x_tokens(const __nv_bfloat16 * w, const __nv_bfloat16 * xb, float * y, int rows, int cols, int tokens, cudaStream_t s) {
+    if (rows <= 0 || cols <= 0 || cols % 8 || tokens <= 0 || tokens > 8 || !w || !xb || !y) return false;
+    if (!(rows <= 16 || (rows <= 1024 && cols >= 1024))) return false;
+    const int thr = std::min(256, std::max(32, (cols / 8 / 4 + 31) / 32 * 32));
+    const int r = std::max(1, gemv_rows_per_block(rows, tokens, 0) / 2);
+    const unsigned g = unsigned((rows + r - 1) / r);
+    switch (r) {
+    case 1: bx_rows_by_tokens<1>(tokens, g, thr, s, w, xb, y, rows, cols); break; case 2: bx_rows_by_tokens<2>(tokens, g, thr, s, w, xb, y, rows, cols); break;
+    case 4: bx_rows_by_tokens<4>(tokens, g, thr, s, w, xb, y, rows, cols); break; default: bx_rows_by_tokens<8>(tokens, g, thr, s, w, xb, y, rows, cols); break;
+    }
+    return true;
+}
 void fn_gemv_bf16_tokens_ld(const __nv_bfloat16 * w, const float * x, float * y, int rows, int cols, int tokens, int64_t ldy, cudaStream_t s, int rpb) {
     if (rows <= 0 || cols <= 0 || cols % 8 || tokens <= 0 || ldy < rows || !w || !x || !y) throw std::invalid_argument("Flash-Next bf16 strided gemv: invalid shape or pointer");
     if (!(rows <= 16 || (rows <= 1024 && cols >= 1024))) throw std::invalid_argument("Flash-Next bf16 strided gemv: rows take the warp-per-row path");
@@ -1838,5 +2174,213 @@ void fn_gemv_bf16_tokens_ld(const __nv_bfloat16 * w, const float * x, float * y,
         const int k = std::min(8, tokens - t0); const float * xt = x + int64_t(t0) * cols; float * yt = y + int64_t(t0) * ldy;
         bf16_few_launch(k, rows, cols, thr, s, w, xt, yt, ldy, rpb);
     }
+}
+// ---- decode glue fusions (each bit-identical to the launches it replaces: tests/glue_fuse.cu) ----
+// The hyper-connection down projection (low_rows rows, silu(x / c) of low_bf16_k as its epilogue: fp32 rows and their BF16
+// image) and the inject projection (streams rows) on the same BF16 image in one launch. Each row's sum is
+// fn_gemv_bf16x_tiles_k's (same threads, columns per thread, reductions); R rows of one segment per block.
+template<int R, int T> __global__ void hc_down_inject_k(const __nv_bfloat16 * wd, const __nv_bfloat16 * wi, const __nv_bfloat16 * x,
+                                                        float * low, __nv_bfloat16 * lowb, float * inject, int low_rows, int streams,
+                                                        int cols, int c) {
+    const int nb0 = (low_rows + R - 1) / R, seg = int(blockIdx.x) >= nb0;
+    const int rows = seg ? streams : low_rows, row0 = (seg ? int(blockIdx.x) - nb0 : int(blockIdx.x)) * R;
+    const __nv_bfloat16 * w = seg ? wi : wd;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    float sum[R][T];
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int t = 0; t < T; ++t) sum[r][t] = 0.f;
+#pragma unroll 4
+    for (int v = threadIdx.x; v < cols / 8; v += blockDim.x) {
+        float xs[T][8];
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const uint4 p = reinterpret_cast<const uint4 *>(x + int64_t(t) * cols)[v];
+            const __nv_bfloat16 * xv = reinterpret_cast<const __nv_bfloat16 *>(&p);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) xs[t][k] = __bfloat162float(xv[k]);
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint4 packed = reinterpret_cast<const uint4 *>(w + int64_t(min(row0 + r, rows - 1)) * cols)[v];
+            const __nv_bfloat16 * wv = reinterpret_cast<const __nv_bfloat16 *>(&packed);
+            #pragma unroll
+            for (int t = 0; t < T; ++t)
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) sum[r][t] += __bfloat162float(wv[k]) * xs[t][k];
+        }
+    }
+    __shared__ float part[R * T][8];
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float s = sum[r][t];
+            for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(0xffffffffu, s, d);
+            if (!lane) part[r * T + t][warp] = s;
+        }
+    __syncthreads();
+    for (int i = threadIdx.x; i < R * T; i += blockDim.x) {
+        const int r = i / T, t = i % T;
+        if (row0 + r >= rows) continue;
+        float s = 0.f;
+        for (int k = 0; k < int(blockDim.x / 32); ++k) s += part[i][k];
+        if (seg) inject[int64_t(t) * streams + row0 + r] = s;
+        else {
+            const int64_t at = int64_t(t) * low_rows + row0 + r;
+            const float v = s / c; const float y = v / (1.f + expf(-v)); low[at] = y; lowb[at] = __float2bfloat16_rn(y);
+        }
+    }
+}
+template <int R> static void down_inject_by_tokens(int k, unsigned g, int thr, cudaStream_t s, const __nv_bfloat16 * wd, const __nv_bfloat16 * wi,
+                                                   const __nv_bfloat16 * x, float * low, __nv_bfloat16 * lowb, float * inject, int lr, int st, int cols, int c) {
+    switch (k) {
+    case 1: hc_down_inject_k<R, 1><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
+    case 2: hc_down_inject_k<R, 2><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
+    case 3: hc_down_inject_k<R, 3><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
+    case 4: hc_down_inject_k<R, 4><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
+    case 5: hc_down_inject_k<R, 5><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
+    case 6: hc_down_inject_k<R, 6><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
+    case 7: hc_down_inject_k<R, 7><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
+    default: hc_down_inject_k<R, 8><<<g, thr, 0, s>>>(wd, wi, x, low, lowb, inject, lr, st, cols, c); break;
+    }
+}
+bool hc_down_inject_bf16x(const __nv_bfloat16 * wd, const __nv_bfloat16 * wi, const __nv_bfloat16 * xb, float * low, __nv_bfloat16 * lowb,
+                          float * inject, int low_rows, int streams, int cols, int tokens, int c, cudaStream_t s) {
+    auto block_rows = [&](int rows) { return rows <= 16 || (rows <= 1024 && cols >= 1024); };  // fn_gemv_bf16x_tokens' shapes
+    if (!wd || !wi || !xb || !low || !lowb || !inject || low_rows <= 0 || streams <= 0 || c <= 0 || cols <= 0 || cols % 8 ||
+        tokens <= 0 || tokens > 8 || !block_rows(low_rows) || !block_rows(streams)) return false;
+    const int thr = std::min(256, std::max(32, (cols / 8 / 4 + 31) / 32 * 32));
+    const int r = std::max(1, gemv_rows_per_block(low_rows, tokens, 0) / 2);
+    const unsigned g = unsigned((low_rows + r - 1) / r + (streams + r - 1) / r);
+    switch (r) {
+    case 1: down_inject_by_tokens<1>(tokens, g, thr, s, wd, wi, xb, low, lowb, inject, low_rows, streams, cols, c); break;
+    case 2: down_inject_by_tokens<2>(tokens, g, thr, s, wd, wi, xb, low, lowb, inject, low_rows, streams, cols, c); break;
+    case 4: down_inject_by_tokens<4>(tokens, g, thr, s, wd, wi, xb, low, lowb, inject, low_rows, streams, cols, c); break;
+    default: down_inject_by_tokens<8>(tokens, g, thr, s, wd, wi, xb, low, lowb, inject, low_rows, streams, cols, c); break;
+    }
+    return true;
+}
+// The hyper-connection up projection (fn_gemv_bf16_short_k: 8 lanes per row, the same per-row sums) and hc_mix in one launch:
+// a block holds the 4 streams' rows of 8 columns, keeps their logits in shared memory and mixes them as mix_k does.
+// mixed_h / mixed_b (optional): the FP16 / BF16 images of the mixed rows (what a conversion gives).
+template<int T> __global__ void __launch_bounds__(256) hc_up_mix_k(const __nv_bfloat16 * w, const float * x, const float * norm, float * out,
+                                                                   __half * outh, __nv_bfloat16 * outb, int h, int cols) {
+    constexpr int c = 4;
+    const int g = threadIdx.x / 8, sub = threadIdx.x & 7, stream = g / 8, j0 = blockIdx.x * 8, row = stream * h + j0 + g % 8;
+    const uint4 * wr = reinterpret_cast<const uint4 *>(w + int64_t(row) * cols);
+    float sum[T];
+    #pragma unroll
+    for (int t = 0; t < T; ++t) sum[t] = 0.f;
+#pragma unroll 4  // several columns' weight loads in flight (one accumulation order per sum, as short_k)
+    for (int v = sub; v < cols / 8; v += 8) {
+        const uint4 packed = wr[v];
+        const __nv_bfloat16 * wv = reinterpret_cast<const __nv_bfloat16 *>(&packed);
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float4 xa = reinterpret_cast<const float4 *>(x + int64_t(t) * cols)[2 * v], xb = reinterpret_cast<const float4 *>(x + int64_t(t) * cols)[2 * v + 1];
+            const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) sum[t] += __bfloat162float(wv[k]) * __bfloat162float(__float2bfloat16_rn(xs[k]));
+        }
+    }
+    __shared__ float lg[T][c][8];
+    #pragma unroll
+    for (int t = 0; t < T; ++t) {
+        for (int d = 4; d; d >>= 1) sum[t] += __shfl_xor_sync(0xffffffffu, sum[t], d);
+        if (!sub) lg[t][stream][g % 8] = sum[t];
+    }
+    __syncthreads();
+    if (threadIdx.x >= T * 8) return;
+    const int t = threadIdx.x / 8, jj = threadIdx.x % 8, j = j0 + jj;
+    float acc = 0.f;
+    for (int st = 0; st < c; ++st) {
+        const int64_t at = (int64_t(t) * c + st) * h + j;
+        const float gate = 1.f / (1.f + expf(-lg[t][st][jj]));
+        acc = __fadd_rn(acc, __fmul_rn(norm[at], gate));
+    }
+    const float v = acc / c; const int64_t o = int64_t(t) * h + j;
+    out[o] = v; if (outh) outh[o] = __float2half_rn(v);
+    if (outb) outb[o] = __float2bfloat16_rn(v);
+}
+bool hc_up_mix_bf16(const __nv_bfloat16 * w, const float * low, const float * norm, float * mixed, __half * mixed_h, __nv_bfloat16 * mixed_b,
+                    int h, int c, int low_rows, int tokens, cudaStream_t s) {
+    const int rows = h * c;  // fn_gemv_bf16_tokens' short-row path: !few, cols <= 512, rows >= 2048
+    if (!w || !low || !norm || !mixed || c != 4 || h <= 0 || h % 8 || low_rows <= 0 || low_rows % 8 || low_rows > 512 || rows < 2048 ||
+        tokens <= 0 || tokens > 8) return false;
+    const unsigned g = unsigned(h / 8);
+    switch (tokens) {
+    case 1: hc_up_mix_k<1><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
+    case 2: hc_up_mix_k<2><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
+    case 3: hc_up_mix_k<3><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
+    case 4: hc_up_mix_k<4><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
+    case 5: hc_up_mix_k<5><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
+    case 6: hc_up_mix_k<6><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
+    case 7: hc_up_mix_k<7><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
+    default: hc_up_mix_k<8><<<g, 256, 0, s>>>(w, low, norm, mixed, mixed_h, mixed_b, h, low_rows); break;
+    }
+    return true;
+}
+// fn_moe_combine_k then combine_k out of place (residual -> out, [n][c][h]): the expert sum is formed once, never stored
+__global__ void fn_moe_hc_combine_to_k(const __nv_bfloat16 * r, const float * w, const float * sh, const float * sw, const float * inject,
+                                       const float * residual, float * out, int h, int k, int c, int n) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i >= int64_t(n) * h) return;
+    const int t = int(i / h), j = int(i % h); float v = 0.f;
+    for (int e = 0; e < k; ++e) v += w[t * k + e] * __bfloat162float(r[(int64_t(t) * k + e) * h + j]);
+    const float fo = v + sw[t] * sh[i];
+    for (int stream = 0; stream < c; ++stream) {
+        const float scatter = 2.f / (1.f + expf(-inject[t * c + stream] / c));
+        const int64_t at = (int64_t(t) * c + stream) * h + j;
+        out[at] = __fadd_rn(residual[at], __fmul_rn(fo, scatter));
+    }
+}
+void fn_moe_hc_combine_to(const __nv_bfloat16 * r, const float * w, const float * sh, const float * sw, const float * inject, const float * residual,
+                          float * out, int h, int k, int c, int n, cudaStream_t s) {
+    if (!r || !w || !sh || !sw || !inject || !residual || !out || out == residual || h <= 0 || k <= 0 || c <= 0 || n <= 0)
+        throw std::invalid_argument("Flash-Next MoE + HC combine: invalid shape or pointer");
+    fn_moe_hc_combine_to_k<<<(int64_t(n) * h + 255) / 256, 256, 0, s>>>(r, w, sh, sw, inject, residual, out, h, k, c, n);
+}
+// Decode blocks: the q norm / RoPE (fn_norm_rope_tab_k on the interleaved [q|gate] rows), the k norm / RoPE written as BF16
+// straight into the KV cache rows, and v's BF16 conversion into its cache rows, in one launch (a warp per row: q rows first,
+// then k rows, whose warp also converts the same v row). The same floats as fn_norm_rope + f32_to_bf16 + the row copies.
+__global__ void fn_attention_prep_k(const float * qg, const float * k, const float * v, const float * qw, const float * kw, float * q,
+                                    __nv_bfloat16 * kc, __nv_bfloat16 * vc, const float2 * tab, int heads, int kvheads, int dim, int n,
+                                    int rotary, float eps) {
+    const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31, qrows = heads * n;
+    if (row >= qrows + kvheads * n) return;
+    const bool is_q = row < qrows;
+    const int r = is_q ? row : row - qrows, hs = is_q ? heads : kvheads, head = r % hs, token = r / hs;
+    const float * src = is_q ? qg + (int64_t(token) * heads + head) * dim * 2 : k + (int64_t(token) * kvheads + head) * dim;
+    const float * weight = is_q ? qw : kw;
+    float ss = 0.f;
+    for (int d = lane; d < dim; d += 32) ss += src[d] * src[d];
+    for (int step = 16; step; step >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, step);
+    const float inv = rsqrtf(ss / dim + eps);
+    const int half = rotary / 2;
+    for (int d = lane; d < dim; d += 32) {
+        float val = __fmul_rn(__fmul_rn(src[d], inv), weight[d]);
+        if (d < rotary) {
+            const float2 cs = tab[int64_t(token) * half + d % half];
+            const float cosine = cs.x, sine = cs.y;
+            const float other = __fmul_rn(__fmul_rn(src[d < half ? d + half : d - half], inv), weight[d < half ? d + half : d - half]);
+            val = d < half ? val * cosine - other * sine : val * cosine + other * sine;
+        }
+        if (is_q) q[int64_t(r) * dim + d] = val;
+        else { kc[int64_t(r) * dim + d] = __float2bfloat16_rn(val); vc[int64_t(r) * dim + d] = __float2bfloat16_rn(v[int64_t(r) * dim + d]); }
+    }
+}
+bool fn_attention_prep(const float * qg, const float * k, const float * v, const float * q_weight, const float * k_weight, float * q,
+                       __nv_bfloat16 * k_cache, __nv_bfloat16 * v_cache, int heads, int kvheads, int dim, int n, int pos, int rot,
+                       float theta, float eps, cudaStream_t s) {
+    if (heads <= 0 || kvheads <= 0 || dim <= 0 || n <= 0 || n >= 64 || pos < 0 || rot < 2 || rot > dim || rot % 2 || !std::isfinite(theta) ||
+        theta <= 0.f || !std::isfinite(eps) || eps <= 0.f || !qg || !k || !v || !q_weight || !k_weight || !q || !k_cache || !v_cache)
+        throw std::invalid_argument("Flash-Next attention prep: invalid shape, position, pointer or epsilon");
+    const float2 * tab = fn_rope_positions(int64_t(pos) + n - 1, rot, theta, s);
+    if (!tab) return false;
+    const int rows = (heads + kvheads) * n;
+    fn_attention_prep_k<<<(rows + 7) / 8, 256, 0, s>>>(qg, k, v, q_weight, k_weight, q, k_cache, v_cache, tab + size_t(pos) * (rot / 2), heads,
+                                                      kvheads, dim, n, rot, eps);
+    return true;
 }
 } // namespace tqllm_cuda

@@ -1,7 +1,9 @@
+#include "layer_split.hpp"
 #include "tqllm/options.hpp"
 
 #include "flags_gen.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,7 +24,7 @@ std::string codec(const std::string & t) {  // llama.cpp cache type names accept
 }  // namespace
 
 std::string EngineOptions::kv_format() const {
-    if (!kv.empty()) return kv;
+    if (!kv.empty()) return kv == "q8" ? "q8/q8" : kv;  // q8: the rotated int8 codec on K and V (QSA rows, tree verify)
     if (cache_k.empty() && cache_v.empty()) return "bf16";
     const std::string k = cache_k.empty() ? "tq3" : codec(cache_k);
     const std::string v = cache_v.empty() ? k : codec(cache_v);
@@ -30,18 +32,17 @@ std::string EngineOptions::kv_format() const {
 }
 
 std::vector<std::string> exact_conflicts(const EngineOptions & o, bool flashnext, bool no_exact_path,
-                                         const char * (*env)(const char *), int slots) {
+                                         const char * (*env)(const char *), int) {
     std::vector<std::string> out;
     if (!o.exact) return out;
     if (o.prefill_int8 == 1) out.push_back("--prefill-int8 on: int8 prefill GEMMs (KLD 0.003-0.007 vs FP16 prefill)");
+    if (o.gdn_state_f16) out.push_back("--gdn-state f16: FP16 Gated DeltaNet state (KLD +0.0006 vs FP32)");
     if (o.prefill_fp8 == 1) out.push_back("--prefill-fp8 on: FP8 prefill GEMMs (KLD 0.003-0.005 vs FP16 prefill)");
     if (const std::string kv = o.kv_format(); kv != "bf16") out.push_back("KV " + kv + " (-ctk / -ctv / --kv): a lossy KV cache");
     if (flashnext)
-        for (const char * v : {"TQFN_PREFILL_INT8", "TQFN_DENSE_INT8", "TQFN_TAIL_SKIP", "TQFN_CPU_MISS"})
+        for (const char * v : {"TQFN_PREFILL_INT8", "TQFN_DENSE_INT8", "TQFN_CPU_MISS"})
             if (const char * s = env(v); s && std::atoi(s) != 0) out.push_back(std::string(v) + " set: an approximation");
     if (no_exact_path) out.push_back("MiniMax / GLM have no exact path yet: they run their approximate path");
-    if (flashnext && o.prompt_cache && slots > 1)
-        out.push_back("--prompt-cache on: a reused prompt prefix splits the prefill, so the text can differ from an uncached prompt");
     for (const auto & p : o.inexact_patches) out.push_back("--plugin patch " + p + ": not byte-identical to the built-in kernel");
     return out;
 }
@@ -68,6 +69,16 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
         const std::string v = value();
         if (v != "on" && v != "off") throw std::invalid_argument("--exact must be on or off");
         o.exact = v == "on";
+    }
+    else if (a == "--dense-bits") {
+        const std::string v = value();
+        if (v != "8" && v != "4") throw std::invalid_argument("--dense-bits must be 8 or 4");
+        o.dense_bits = std::stoi(v);
+    }
+    else if (a == "--expert-kernels") {
+        const std::string v = value();
+        if (v != "auto" && v != "tensor" && v != "warp") throw std::invalid_argument("--expert-kernels must be auto, tensor or warp");
+        o.expert_kernels = v == "auto" ? -1 : v == "tensor" ? 1 : 0;
     }
     else if (a == "--qsa-from") {
         const std::string v = value();
@@ -99,6 +110,16 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
             throw std::invalid_argument("--prefill-borrow must be all, auto or a bank count");
         o.prefill_borrow = v;
     }
+    else if (a == "--embed-host" || a == "--head-host") {  // memory placement the fit otherwise picks only when short
+        const std::string v = value();
+        if (v != "on" && v != "off") throw std::invalid_argument(a + " must be on or off");
+        (a == "--embed-host" ? o.embed_host : o.head_host) = v == "on";
+    }
+    else if (a == "--gdn-state") {
+        const std::string v = value();
+        if (v != "f32" && v != "f16") throw std::invalid_argument("--gdn-state must be f32 or f16");
+        o.gdn_state_f16 = v == "f16";
+    }
     else if (a == "--prefill-int8") {
         const std::string v = value();
         if (v != "on" && v != "off") throw std::invalid_argument("--prefill-int8 must be on or off");
@@ -112,8 +133,9 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
     else if (a == "--prompt-cache") {
         const std::string v = value();
         if (v != "on" && v != "off") throw std::invalid_argument("--prompt-cache must be on or off");
-        o.prompt_cache = v == "on";
+        o.prompt_cache = v == "on"; o.prompt_cache_set = true;
     }
+    else if (a == "--prompt-park") o.prompt_park = std::stoi(value());
     else if (a == "--rope-scaling") o.rope.type = value();
     else if (a == "--rope-scale") o.rope.factor = std::stof(value());
     else if (a == "--yarn-orig-ctx") o.rope.orig_ctx = std::stol(value());
@@ -122,12 +144,31 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
     else if (a == "--yarn-beta-fast") o.rope.beta_fast = std::stof(value());
     else if (a == "--yarn-beta-slow") o.rope.beta_slow = std::stof(value());
     else if (a == "-md" || a == "--model-draft") o.draft_model = value();
-    else if (a == "--tp-rank") o.tp_rank = std::stoi(value()), o.tp_world = 2;
+    else if (a == "--tp-rank") { o.tp_rank = count(0); if (o.tp_world < 2) o.tp_world = 2; }  // two ranks unless --tp-world says more
+    else if (a == "--tp-world") o.tp_world = count(2);
     else if (a == "--tp-peer") o.tp_peer = value();
+    else if (a == "--split") {
+        const std::string v = value();
+        if (v == "layer") o.split_layers = true;
+        else if (v == "experts") o.split_experts = true;
+        else throw std::invalid_argument("--split: layer or experts");
+    }
+    else if (a == "--split-at") o.split_at = parse_split_at(value());
     else if (a == "--tp-port") o.tp_port = std::stoi(value());
     else if (a == "--plugin") o.plugins.push_back(value());
     else if (a == "--hot-map") o.hot_map = value();
+    else if (a == "--ablate") {
+        o.ablate = value();
+        if (o.ablate.empty()) throw std::invalid_argument("--ablate needs a TQAB file");
+    }
     else if (a == "--draft-vocab") o.draft_vocab = value();
+    else if (a == "--lora") o.lora.push_back(value()), o.lora_scaled.push_back(std::nanf(""));
+    else if (a == "--lora-scaled") {
+        const std::string f = value();
+        o.lora.push_back(f), o.lora_scaled.push_back(std::stof(value()));
+    }
+    else if (a == "--lora-scale") o.lora_scale = std::stof(value());
+    else if (a == "--lora-init-without-apply") o.lora_init_without_apply = true;
     else if (a == "--mtp") o.native_mtp = true;
     else if (a == "--draft-window") o.draft_window = count(0);
     else if (a == "--draft-retrieve") o.draft_retrieve = count(0);
@@ -159,13 +200,15 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
 }
 
 const char * engine_options_usage() {
-    return "  engine: [--exact on|off (on)] [-ctk K] [-ctv V] (KV codecs; llama.cpp names q8_0 / q4_0 / tq3_0 too) | [--kv FORMAT] (--list-kv) [--kv-store flat] [--kv-host N [--kv-stage on|off] [--kv-compact R [--kv-compact-at idle|turn]]] [--prompt-cache on|off] [--prefill-fp8 on|off] [--prefill-int8 on|off]\n"
-           "          [--qsa-from N|off (QSA models: sparse attention past N keys; default the file's, else 49152)]\n"
+    return "  engine: [--exact on|off (on: reference precision; with the prompt cache a long prompt is read in two parts at its reuse point)] [--dense-bits 8|4 (--exact off: dense weights; 4 = faster, larger KLD)] [-ctk K] [-ctv V] (KV codecs; llama.cpp names q8_0 / q4_0 / tq3_0 too) | [--kv FORMAT] (--list-kv) [--kv-store flat] [--kv-host N [--kv-stage on|off] [--kv-compact R [--kv-compact-at idle|turn]]] [--embed-host on|off] [--head-host on|off] [--prompt-cache on|off (Flash-Next: on where memory fits)] [--prefill-fp8 on|off] [--prefill-int8 on|off]\n [--gdn-state f32|f16]"
+           "          [--qsa-from N|off (QSA models: sparse attention past N keys; Metal default the file's, else 49152; CUDA off unless given)]\n"
            "          [--plugin PATH (repeatable: weight-format plugin, CUDA builds)]\n"
            "          [--rope-scaling none|linear|yarn --rope-scale F [--yarn-orig-ctx N]] (context past training, llama.cpp names)\n"
+           "          [--lora FILE | --lora-scaled FILE S (repeatable: runtime LoRA adapters, ids 0, 1, ...)] [--lora-scale S (1)] [--lora-init-without-apply] (a request's \"lora\": [{\"id\": 0, \"scale\": 1}] overrides)\n"
            "          [-md DRAFTER.gguf] [--draft-vocab FILE] [--draft-window N] [--draft-retrieve C] [--no-tree] [--lookup L [--lookup-first K]] [-ub N] [-ncmoe N (first N layers\' MoE experts in host memory)] [--moe-host-mb M|auto [--moe-profile FILE] (least-routed experts in host memory) [--moe-cache-mb C|auto (VRAM cache of recently used host experts, default auto)]]\n"
            "          Flash-Next prefill: [--prefill-chunk N (16384)] [--prefill-sub N (2048)] [--prefill-stage N (192)] [--prefill-reserve-mb N (1000)]\n"
            "          [--prefill-arena-mb N (3800)] [--dense-cache-mb N (600)] [--prefill-borrow auto|all|N (auto)]\n"
+           "          Flash-Next: [--ablate FILE (directional ablation from a TQAB file; docs/reference/options.md)]\n"
            "          [-fit on|off (on)] [-fitt MiB free after loading (768; 256 under WSL)] [-fitc smallest context the fit may set (4096)] [--mtp (draft with the model's own MTP head; text-only, greedy or sampled, --np 1) (not with -md)] [-fitl on|off (on: pick KV / context / prefill buffers to fit and announce them; off: refuse instead)] [--gemm-rows N (prefill FP16 weight blocks of N rows; 0 whole matrices)]\n"
            "          [--slot-reserve MiB free per parallel slot (128)] [--graph-cache captured CUDA graphs kept (256)] [--graph-keep-mb MiB: a graph miss also evicts while less is free (384)]\n";
 }

@@ -54,12 +54,18 @@ class Checkpoint {
     std::map<std::string, size_t> owners_;
 public:
     // after the experts are in pinned memory: drop the trunk expert pages, keep every tensor read per token cached
+    // the same, for one layer's trunk experts (build_packed drops each layer once it is copied)
+    void release_layer_expert_pages(int layer) const {
+        for (const auto & [name, i] : owners_) if (tqllm::flashnext::drop_layer_after_pack(name, layer)) files_[i]->release_tensor(name);
+    }
     void release_expert_pages() const { for (const auto & [name, i] : owners_) if (tqllm::flashnext::drop_after_pack(name)) files_[i]->release_tensor(name); }
-    size_t warm_tensors(int threads, double host_ram_bytes) const {
+    size_t warm_tensors(int threads, double host_ram_bytes, double available = 0) const {
         size_t n = 0;
         for (const auto & [name, i] : owners_)
-            if (tqllm::flashnext::warm_at_start(name, double(files_[i]->file().tensors.at(name).bytes), host_ram_bytes))  // the size, not a read
+            if (tqllm::flashnext::warm_at_start(name, double(files_[i]->file().tensors.at(name).bytes), host_ram_bytes, available))  // the size, not a read
                 n += files_[i]->warm_tensor(name, threads);
+            else if (tqllm::flashnext::read_rows_randomly(name, double(files_[i]->file().tensors.at(name).bytes), host_ram_bytes, available))
+                files_[i]->advise_random(name);
         return n;
     }
     Qwen4ExpConfig config;
@@ -121,6 +127,17 @@ public:
         parked_.erase(it);
     }
     size_t park_heads() const { return park("output.weight") + park("draft_head"); }
+    // the device bytes park_heads() would hand back, without moving anything (a plan decides with it whether parking can
+    // make the prompt one chunk: pinning the copy costs ~0.9 s, so a probe that cannot succeed must not be paid)
+    size_t heads_bytes() const {
+        size_t total = 0;
+        for (const char * key : {"output.weight", "draft_head"}) {
+            const auto it = resident_.find(key);  // the same tensors park() moves
+            if (it == resident_.end() || !it->second || !it->second->m.fmt || it->second->dense || it->second->mem.empty() || parked_.count(key)) continue;
+            for (const auto & buf : it->second->mem) total += buf->count;
+        }
+        return total;
+    }
     void unpark_heads() const { unpark("output.weight"); unpark("draft_head"); }
     mutable std::map<std::string, std::unique_ptr<Device<float>>> dense_dev_;
     mutable cublasHandle_t blas_ = nullptr;
@@ -133,6 +150,14 @@ public:
         const Checkpoint & cp;
         SharedBf16(const Checkpoint & c, const float * x, size_t count, const __nv_bfloat16 * img) : cp(c) { c.bf16_src_ = x; c.bf16_count_ = count; c.bf16_img_ = img; }
         ~SharedBf16() { cp.bf16_src_ = nullptr; cp.bf16_img_ = nullptr; }
+    };
+    // decode projections (up to 64 tokens) launch on this stream while an OnStream is alive (a SideBranch); other paths keep the
+    // calling stream
+    mutable cudaStream_t stream_ = nullptr;
+    struct OnStream {
+        const Checkpoint & cp; cudaStream_t prev;
+        OnStream(const Checkpoint & c, cudaStream_t s) : cp(c), prev(c.stream_) { c.stream_ = s; }
+        ~OnStream() { cp.stream_ = prev; }
     };
     struct SharedInput {
         const Checkpoint & cp; std::unique_ptr<Device<__half>> buf; bool set = false;
@@ -219,6 +244,34 @@ public:
             files_.push_back(std::move(m)); has_mtp = true;
         }
         mtp_files_.clear();
+    }
+    // --exact off: the BF16 hyper-connection mixers' down / up (1.26 of ~4.9 GB a decode step reads) requantised to Q8_0 in
+    // memory (llama.cpp's Q8_0 rounding of the same BF16 values); they then take the quantised
+    // mixer path. Returns the tensors replaced.
+    int requant_hc_mixers_q8() {
+        int count = 0;
+        for (const auto & [name, idx] : owners_) {
+            const bool mixer = name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0 &&
+                               (name.find("hc_attn_down") != std::string::npos || name.find("hc_attn_up") != std::string::npos ||
+                                name.find("hc_ffn_down") != std::string::npos || name.find("hc_ffn_up") != std::string::npos ||
+                                name.rfind("output_hc_down", 0) == 0 || name.rfind("output_hc_up", 0) == 0);
+            if (!mixer) continue;
+            auto & f = *files_[idx]; const auto & t = f.file().tensors.at(name);
+            if (t.type != GGML_BF16 || t.ne.empty() || t.ne[0] % 32) continue;
+            const auto raw = f.tensor(name); const size_t n = raw.size / 2;
+            std::vector<char> q(n / 32 * 34);
+            const auto * w = reinterpret_cast<const uint16_t *>(raw.data);
+            for (size_t b = 0; b < n / 32; ++b) {
+                float v[32], amax = 0.f;
+                for (int i = 0; i < 32; ++i) { const uint32_t u = uint32_t(w[b * 32 + i]) << 16; std::memcpy(&v[i], &u, 4); amax = std::max(amax, std::fabs(v[i])); }
+                const float d = amax / 127.f, id = d ? 1.f / d : 0.f;
+                const __half dh = __float2half_rn(d);
+                char * o = q.data() + b * 34; std::memcpy(o, &dh, 2);
+                for (int i = 0; i < 32; ++i) o[2 + i] = char(int8_t(std::lround(v[i] * id)));
+            }
+            f.replace_tensor(name, GGML_Q8_0, std::move(q)); ++count;
+        }
+        return count;
     }
     bool has_mtp = false;
     std::vector<std::unique_ptr<MappedGguf>> mtp_files_;
@@ -335,6 +388,7 @@ public:
         };
         const auto raw = f.tensor(name);
         slot.m = format->load(std::vector<char>(raw.data, raw.data + raw.size), rows, cols, upload, nullptr);
+        if (resident) tqllm::tile_dense(slot.m);  // K6 / K5: tiled loads, same bits
     }
     // a resident weight the FP16 prefill GEMMs read through an FP16 copy: quantised (dequantised), BF16 or F32 (rounded
     // to nearest; mixer weights sit far inside FP16's range)
@@ -360,15 +414,29 @@ public:
     const __half * half_weight(const std::string & name, int rows, int cols, int tokens, std::unique_ptr<Device<__half>> & wh) const {
         return dense_half(name, half_key(name, rows, cols), size_t(rows) * cols, tokens, [&](__half * d) { fill_half(name, rows, cols, d); }, wh);
     }
+    // FP16 x FP16 GEMM, rows x tokens over cols (weight transposed), into y (FP16 or FP32, leading dimension ldy):
+    // fp16 accumulate with an FP16 result (widened for an FP32 y) when fast_accumulate, else fp32 accumulate as before
+    void gemm_hh(const __half * w, const __half * x, void * y, cudaDataType yt, int rows, int tokens, int cols, int ldy, const std::string & what) const {
+        if (tqllm::flashnext::fast_accumulate(run.exact, tokens)) {
+            const __half one = __float2half(1.f), zero = __float2half(0.f);
+            std::unique_ptr<Device<__half>> t; __half * yh = static_cast<__half *>(y);
+            if (yt != CUDA_R_16F) { t = std::make_unique<Device<__half>>(size_t(ldy) * tokens); yh = t->p; }
+            require(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &one, w, CUDA_R_16F, cols, x, CUDA_R_16F, cols, &zero,
+                                 yh, CUDA_R_16F, ldy, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS, "fp16-accumulate GEMM failed: " + what);
+            if (t) tqllm_cuda::h_to_f32(yh, static_cast<float *>(y), int64_t(ldy) * tokens, nullptr);
+            return;
+        }
+        const float alpha = 1.f, beta = 0.f;
+        require(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &alpha, w, CUDA_R_16F, cols, x, CUDA_R_16F, cols, &beta,
+                             y, yt, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS, what);
+    }
     // an FP16 image times the weight's FP16 copy, FP16 out (fp32 accumulate, one rounding): the HC mixer's up projection
     void project_hh(const std::string & name, const __half * x, __half * y, int cols, int rows, int tokens) const {
         const auto & t = file(name).file().tensors.at(name);
         require(t.ne == std::vector<uint64_t>{uint64_t(cols), uint64_t(rows)} && half_copy_ok(name), "FP16 projection: " + name);
         std::unique_ptr<Device<__half>> wh;
         const __half * w = dense_half(name, half_key(name, rows, cols), size_t(rows) * cols, tokens, [&](__half * d) { fill_half(name, rows, cols, d); }, wh);
-        const float alpha = 1.f, beta = 0.f;
-        require(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &alpha, w, CUDA_R_16F, cols, x, CUDA_R_16F, cols, &beta,
-                             y, CUDA_R_16F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS, "fp16 GEMM failed: " + name);
+        gemm_hh(w, x, y, CUDA_R_16F, rows, tokens, cols, rows, "fp16 GEMM failed: " + name);
     }
     // two projections of one FP16 image (the HC mixer's down and inject) in one dense FP16 GEMM over the stacked weight
     // [a rows | b rows | zero rows to a multiple of 8]: y is [tokens][ld], ld = (ra + rb) rounded up to 8. The image is
@@ -386,10 +454,7 @@ public:
             fill_half(a, ra, cols, d); fill_half(b, rb, cols, d + size_t(ra) * cols);
             if (ld > ra + rb) ck(cudaMemsetAsync(d + size_t(ra + rb) * cols, 0, size_t(ld - ra - rb) * cols * sizeof(__half), nullptr));
         }, wh);
-        const float alpha = 1.f, beta = 0.f;
-        require(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, ld, tokens, cols, &alpha, w, CUDA_R_16F, cols, x, CUDA_R_16F, cols, &beta,
-                             y, CUDA_R_32F, ld, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS,
-                "stacked fp16 GEMM failed: " + a);
+        gemm_hh(w, x, y, CUDA_R_32F, ld, tokens, cols, ld, "stacked fp16 GEMM failed: " + a);
         return true;
     }
     void project_h_bf16w(const std::string & name, const __half * x, float * y, int cols, int rows, int tokens) const {
@@ -398,13 +463,15 @@ public:
         const __nv_bfloat16 * b = bf16_device(name);
         auto & r = resident_[name + "#f16"]; if (!r) r = std::make_unique<Resident>();
         if (r->mem.empty()) {
+            // the FP16 copy is made by a kernel: inside a graph capture it would only run if the capture succeeds, and a
+            // failed capture left the copy cached unwritten. Made outside captures only (the layer reruns plain)
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone)
+                throw std::runtime_error("FP16 weight copy of " + name + " on its first use inside a graph capture");
             PersistentAlloc keep; auto buffer = std::make_unique<Device<char>>(size_t(rows) * cols * sizeof(__half));
             tqllm_cuda::bf16_to_h(b, reinterpret_cast<__half *>(buffer->p), rows * cols, nullptr); r->mem.push_back(std::move(buffer));
         }
-        const float alpha = 1.f, beta = 0.f;
-        require(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &alpha, r->mem[0]->p, CUDA_R_16F, cols,
-                             x, CUDA_R_16F, cols, &beta, y, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS,
-                "FP16-image projection failed: " + name);
+        gemm_hh(reinterpret_cast<const __half *>(r->mem[0]->p), x, y, CUDA_R_32F, rows, tokens, cols, rows, "FP16-image projection failed: " + name);
     }
     // Resident raw BF16 tensor on the device (decode GEMVs read it directly).
     const __nv_bfloat16 * bf16_device(const std::string & name) const {
@@ -418,9 +485,15 @@ public:
         return reinterpret_cast<const __nv_bfloat16 *>(r->mem[0]->p);
     }
     bool is_bf16(const std::string & name) const { return file(name).file().tensors.at(name).type == GGML_BF16; }
+    // a decode projection of `name` (up to 64 tokens) runs project()'s BF16 GEMV kernels on the calling stream: a fused
+    // launch that reproduces those kernels (bit-identical) may take its place
+    bool bf16_gemv(const std::string & name) const { return resident && !exact_f32() && !bf16_act() && !stream_ && is_bf16(name); }
     const float * dense_device(const std::string & name) const {
         auto & d = dense_dev_[name];
-        if (!d) { PersistentAlloc keep; const auto v = dense(name); d = std::make_unique<Device<float>>(v.size()); d->put(v); }
+        // cached only once uploaded: a first use inside a decode graph capture fails its put (the step reruns plain), and a
+        // buffer kept from that attempt held uninitialised weights for the rest of the process (the QSA indexer's q_norm,
+        // first used by a decode past 2048 positions: every later long prompt attended to the wrong positions)
+        if (!d) { PersistentAlloc keep; d = device_copy(dense(name)); }
         return d->p;
     }
     // Greedy head for the last row of a device [count][hidden] F32 block; the matrix stays resident.
@@ -467,6 +540,16 @@ public:
             r->m.fmt->matvec_f32(r->m, input.p + size_t(b) * H, output.p + size_t(b) * V, std::min(step, count - b), nullptr);
         return output.get();
     }
+    // full-vocabulary logits of `count` BF16 rows on the device (the DFlash2 drafter's head), into logits [count][vocab]
+    int vocab_rows() const { return int(head_resident().m.rows); }
+    void head_logits_bf16(const __nv_bfloat16 * rows, int count, float * logits, cudaStream_t s) const {
+        const auto & r = head_resident(); const size_t V = r.m.rows, H = config.hidden;
+        Device<__half> input(size_t(count) * H);
+        tqllm_cuda::bf16_to_h(rows, input.p, int(size_t(count) * H), s);
+        const int step = std::max(1, r.m.fmt->max_matvec_cols());
+        for (int b = 0; b < count; b += step)
+            r.m.fmt->matvec_f32(r.m, input.p + size_t(b) * H, logits + size_t(b) * V, std::min(step, count - b), s);
+    }
     int head_argmax_device(const float * rows, int count) const {
         const auto & r = head_resident();
         const size_t V = r.m.rows;
@@ -510,6 +593,7 @@ public:
                 const void * ptr = buffer->p; r->mem.push_back(std::move(buffer)); return ptr;
             };
             r->m = weight_format(t.type)->load(sub, int(ids->size()), config.hidden, upload, nullptr);
+            tqllm::tile_dense(r->m);
         }
         Device<__half> input(config.hidden); Device<float> output(ids->size());
         tqllm_cuda::vis_f32_to_h(rows + size_t(count - 1) * config.hidden, input.p, config.hidden, nullptr);
@@ -553,6 +637,7 @@ public:
             };
             const auto raw = f.tensor("output.weight");
             r->m = format->load(std::vector<char>(raw.data, raw.data + raw.size), int(t.ne[1]), config.hidden, upload, nullptr);
+            tqllm::tile_dense(r->m);
             if (req_log) std::fprintf(stderr, "tqllm: head_resident: rebuilt in %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
         return *r;
@@ -644,7 +729,7 @@ public:
                     validate_round(x, std::move(values), cols % 256 == 0 && t.type != GGML_Q8_0 && t.type != GGML_IQ4_NL, name);
                 }
             } else {
-                tqllm_cuda::vis_f32_to_h(input, x.p, int64_t(x.count), nullptr);
+                tqllm_cuda::vis_f32_to_h(input, x.p, int64_t(x.count), tokens <= 64 ? stream_ : nullptr);
             }
             // TQFN_PROJ_GEMM (default on): prefill chunks above 64 tokens use the u4h-family GEMM (weights once per 64 tokens);
             // decode, verify and short chunks keep the exact matvec path
@@ -664,11 +749,8 @@ public:
             if (dense_deq > 0 && tokens >= dense_deq) {
                 std::unique_ptr<Device<__half>> wh;
                 const __half * whp = dense_half(name, matrix.p, size_t(rows) * cols, tokens, [&](__half * w) { matrix.fmt->dequant_h(matrix, w, nullptr); }, wh);
-                const float alpha = 1.f, beta = 0.f;
-                require(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &alpha, whp, CUDA_R_16F, cols,
-                                     xp, CUDA_R_16F, cols, &beta, output_h ? static_cast<void *>(output_h) : static_cast<void *>(output),
-                                     output_h ? CUDA_R_16F : CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
-                        == CUBLAS_STATUS_SUCCESS, "dense fp16 GEMM failed: " + name);
+                gemm_hh(whp, xp, output_h ? static_cast<void *>(output_h) : static_cast<void *>(output), output_h ? CUDA_R_16F : CUDA_R_32F,
+                        rows, tokens, cols, rows, "dense fp16 GEMM failed: " + name);
                 if (!resident) ck(cudaDeviceSynchronize());
                 return;
             }
@@ -681,7 +763,7 @@ public:
             // projections 32 ms of a 210 ms step on GB10 vs 9 ms for 32 rows (11-07)
             const int step = std::min(tokens, matrix.fmt->max_exact_cols()); require(step > 0, "invalid native matvec width");
             for (int base = 0; base < tokens; base += step)
-                matrix.fmt->matvec_f32(matrix, xp + size_t(base) * cols, output + size_t(base) * rows, std::min(step, tokens - base), nullptr);
+                matrix.fmt->matvec_f32(matrix, xp + size_t(base) * cols, output + size_t(base) * rows, std::min(step, tokens - base), tokens <= 64 ? stream_ : nullptr);
             if (!resident) ck(cudaDeviceSynchronize());
             return;
         }
@@ -696,7 +778,10 @@ public:
                     ck(cudaMemcpy(buffer->p, raw.data, raw.size, cudaMemcpyHostToDevice)); r->mem.push_back(std::move(buffer));
                 }
                 if (cols % 8 == 0 && tokens <= 64) {  // decode, verify blocks and short prefill chunks: one weight read per 4 tokens
-                    tqllm_cuda::fn_gemv_bf16_tokens(reinterpret_cast<const __nv_bfloat16 *>(r->mem[0]->p), input, output, rows, cols, tokens, nullptr);
+                    if (bf16_img_ && bf16_src_ == input && bf16_count_ == size_t(cols) * tokens &&
+                        tqllm_cuda::fn_gemv_bf16x_tokens(reinterpret_cast<const __nv_bfloat16 *>(r->mem[0]->p), bf16_img_, output, rows, cols, tokens, stream_))
+                        return;  // the input's BF16 image (same bits)
+                    tqllm_cuda::fn_gemv_bf16_tokens(reinterpret_cast<const __nv_bfloat16 *>(r->mem[0]->p), input, output, rows, cols, tokens, stream_);
                     return;
                 }
                 const bool have_img = bf16_img_ && bf16_src_ == input && bf16_count_ == size_t(cols) * tokens;
@@ -715,7 +800,7 @@ public:
             const float * matrix = reinterpret_cast<const float *>(weights.p);
             if (resident) {
                 auto & r = resident_[name]; if (!r) r = std::make_unique<Resident>();
-                if (!r->dense) { PersistentAlloc keep; r->dense = std::make_unique<Device<float>>(size_t(rows) * cols); r->dense->put(dense(name, 512 * 1024 * 1024)); }
+                if (!r->dense) { PersistentAlloc keep; r->dense = device_copy(dense(name, 512 * 1024 * 1024)); }  // cached once uploaded (dense_device)
                 matrix = r->dense->p;
             } else if (t.type != GGML_F32) {
                 expanded = std::make_unique<Device<float>>(size_t(rows) * cols);
@@ -740,9 +825,7 @@ public:
                 if (!shared) tqllm_cuda::vis_f32_to_h(input, xh.p, int64_t(xh.count), nullptr);
                 std::unique_ptr<Device<__half>> wh;
                 const __half * w = dense_half(name, matrix, size_t(rows) * cols, tokens, [&](__half * d) { tqllm_cuda::vis_f32_to_h(matrix, d, int64_t(rows) * cols, nullptr); }, wh);
-                const float alpha = 1.f, beta = 0.f;
-                require(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &alpha, w, CUDA_R_16F, cols, shared ? half_ : xh.p, CUDA_R_16F, cols,
-                                     &beta, output, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS, "F32 weight fp16 GEMM failed: " + name);
+                gemm_hh(w, shared ? half_ : xh.p, output, CUDA_R_32F, rows, tokens, cols, rows, "F32 weight fp16 GEMM failed: " + name);
                 return;
             }
             cublasHandle_t handle = blas_;

@@ -105,6 +105,26 @@ def main():
                 page.locator('#auth button').click()
                 expect(page.locator('#connection')).to_have_text('Connected')
                 expect(page.locator('#auth')).not_to_be_visible()
+                cluster = page.get_by_role('button', name='Cluster', exact=True)
+                cluster.click()
+                expect(page.get_by_role('heading', name='Cluster overview')).to_be_visible()
+                expect(cluster).to_have_attribute('aria-pressed', 'true')
+                expect(page.locator('#clusterNodes article')).to_have_count(3)
+                expect(page.locator('#clusterDevices article')).to_have_count(2)
+                expect(page.locator('#clusterRoutes')).to_contain_text('local fallback')
+                expect(page.locator('#clusterRoutes')).to_contain_text('State transfer planned from GB10 worker')
+                page.screenshot(path=str(args.output / f'cluster-{browser_name}-desktop.png'), full_page=True)
+                page.set_viewport_size({'width': 390, 'height': 844})
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'cluster mobile overflow'
+                expect(page.get_by_role('heading', name='Local model placement')).to_be_visible()
+                page.screenshot(path=str(args.output / f'cluster-{browser_name}-mobile.png'), full_page=True)
+                mode.write_text('cluster-shift')
+                expect(page.locator('#clusterRoutes li').first).to_contain_text('Route 4')
+                expect(page.locator('#clusterNodes article').nth(1)).to_contain_text('unreachable')
+                mode.write_text('queued')
+                cluster.click()
+                expect(cluster).to_have_attribute('aria-pressed', 'false')
+                page.set_viewport_size({'width': 1440, 'height': 1080})
                 expect(page.locator('#queue')).to_have_text('0 / 1')
                 expect(page.locator('#ramMemory')).to_be_visible()
                 expect(page.locator('#gpuMemory')).to_be_visible()
@@ -188,6 +208,16 @@ def main():
                 expect(page.locator('.msg.model pre:not(.thought)')).to_have_text('<b>safe text</b> cafe\u00e9')
                 assert page.locator('.msg.model b').count() == 0, 'chat rendered model HTML'
                 assert upstream.requests[-1]['chat_template_kwargs']['enable_thinking'] is False
+                # thinking levels come from the snapshot (fixture: low / medium / xhigh, off by default); a level is sent as
+                # reasoning_effort with thinking on
+                assert page.locator('#chatThink option').evaluate_all('(o)=>o.map(x=>x.value)') == ['off', 'low', 'medium', 'xhigh']
+                expect(page.locator('#chatThink')).to_have_value('off')
+                page.locator('#chatThink').select_option('low')
+                page.locator('#chatInput').fill('hello monitor')
+                page.locator('#chatSend').click()
+                expect(page.locator('#chatStatus')).to_have_text('done')
+                assert upstream.requests[-1]['chat_template_kwargs'] == {'enable_thinking': True, 'reasoning_effort': 'low'}, upstream.requests[-1]
+                page.locator('#chatThink').select_option('off')
                 expect(page.locator('#chatStats')).to_contain_text('123.4 tok/s (server)')
                 page.locator('#themeButton').click()
                 assert page.evaluate('document.documentElement.dataset.theme') == 'light'

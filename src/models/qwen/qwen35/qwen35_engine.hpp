@@ -2,14 +2,14 @@
 #include "hf_folder.hpp"
 // The qwen35 engine class (declarations; small and template methods inline). Definitions: qwen35.cpp (factory),
 // qwen35_load.cpp, qwen35_forward.cpp, qwen35_spec.cpp. Internal to src/models/qwen/qwen35/.
-// Modified in the multi-GPU fork: the layer-split members and hooks (qwen35_split.cpp), one captured verify graph
-// per GPU with a split.
 #include "prefill_observer_cuda.hpp"
 // Qwen3.5 dense hybrid decode engine (text path): Gated DeltaNet + gated full attention, BF16 weights.
 #include "dev_alloc.cuh"
 #include "debug.hpp"
 #include "batch_graph_key.hpp"
 #include "engine.hpp"
+#include <array>
+#include <unordered_map>
 #include <random>
 #include "nlohmann/json.hpp"
 #include "qwen2_kernels.cuh"
@@ -21,11 +21,14 @@
 #include "graph_capture.hpp"
 #include "graph_lru.hpp"
 #include "tree_columns.hpp"
+#include "suffix_copy.hpp"
 #include "dev_alloc.cuh"
 #include "fp8_gemm.cuh"
 #include "int8_gemm.cuh"
 #include "qwen35_guard.hpp"
 #include "qwen35_kernels.cuh"
+#include "qwen35_qsa.cuh"
+#include "qwen35_qsa_plan.hpp"
 #include "quant_kernels.cuh"
 #include "moe_kernels.cuh"
 #include "vision_kernels.cuh"
@@ -38,6 +41,8 @@
 #include "kv_store.hpp"
 #include "tqllm/rope_scaling.hpp"
 #include "weight_format.hpp"
+#include "lora.hpp"
+#include "lora.cuh"
 #include "tqllm/tokenizer.hpp"
 
 #include <cublas_v2.h>
@@ -55,7 +60,6 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
-#include <unordered_map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -63,7 +67,7 @@
 #include <vector>
 
 #ifndef TQLLM_VERIFY_COLUMNS
-#define TQLLM_VERIFY_COLUMNS 12
+#define TQLLM_VERIFY_COLUMNS 16
 #endif
 
 namespace tqllm {
@@ -72,14 +76,21 @@ MixStaging mix_staging(Basis basis, bool bf16_ba, bool quantized_model);
 }  // namespace tqllm
 #include "qwen35_types.hpp"
 #include "token_sampling.hpp"
+#include "head_sampler.hpp"
+#include "layer_split.hpp"
+#include "../../../kv/conversation_state.hpp"
+#include "tp_comm.hpp"
+#include "qwen35_rules.hpp"
 namespace tqllm {
 namespace qwen35_detail {
 
 class Qwen35Engine final : public Engine {
 public:
     // `path`: a checkpoint directory (safetensors, BF16), a .gguf file (TQ3_4S / Q6_K / F32), or a mapped folder (exl3).
-    Qwen35Engine(const std::string & path, const std::string & tokpath, uint32_t ctx, int slots, const EngineOptions & o)
-        : opt(o), context_(ctx) {
+    // `tp` (--split layer): this process is one rank of a layer split; it loads and runs only its own layers
+    Qwen35Engine(const std::string & path, const std::string & tokpath, uint32_t ctx, int slots, const EngineOptions & o,
+                 std::shared_ptr<TpComm> tp = nullptr)
+        : opt(o), context_(ctx), tp_(std::move(tp)), model_path_(path) {
         glru.set_cap(size_t(std::max(1, opt.graph_cache)));
         graph_keep = size_t(std::max(0L, opt.graph_keep_mb)) << 20;
         if (slots < 1 || slots > 64) throw std::invalid_argument("slots must be in 1..64");
@@ -93,16 +104,29 @@ public:
         } else {
             cfg = read_config(path);
         }
+        lr_ = tp_ ? layer_range(cfg.layers, tp_->rank(), tp_->world(), opt.split_at) : LayerRange{0, cfg.layers};
+        if (tp_) {
+            if (!gguf || cfg.moe) throw std::invalid_argument("--split layer needs a dense qwen35 GGUF model");
+            if (opt.kv_host > 0 || opt.kv_compact)
+                throw std::invalid_argument("--split layer: --kv-host and --kv-compact are single-GPU only so far");
+            if (cfg.hidden % 256) throw std::invalid_argument("--split layer: hidden size must be a multiple of 256");
+            std::fprintf(stderr, "tqllm: --split layer: rank %d of %d runs layers %u..%u of %u\n", tp_->rank(), tp_->world(),
+                         lr_.lo, lr_.hi - 1, cfg.layers);
+            for (int r = 0; r < tp_->world(); ++r) ranges_.push_back(layer_range(cfg.layers, r, tp_->world(), opt.split_at));
+            head_only_ = slots == 1;  // before any graph is captured: it decides what verify_body sends and runs
+            last_rank_ = tp_->rank() == tp_->world() - 1;
+        }
         ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         set_rope();
         try {
             tokenizer.load(tokpath);
-            eos_ = tokenizer.eos_id();
+            eos_ = stop_ = tokenizer.eos_id();
+            im_start_ = tokenizer.special_id("<|im_start|>");
+            if (const auto u = tokenizer.encode("user"); u.size() == 1) user_tok_ = u[0];
+            result_tok_ = tokenizer.special_id("<tool_response>");
             cb(cublasCreate(&blas));
             cb(cublasSetStream(blas, stream));
             cb(cublasSetMathMode(blas, CUBLAS_TENSOR_OP_MATH));
-            split_setup(slots);
-            tp_setup(slots);
             auto memlog = [](const char * stage) {  // TQLLM_DEBUG=memlog: device memory in use after each load stage, seconds since the first load began
                 static const bool on = tqllm::debug_on("memlog");
                 static const auto t0 = std::chrono::steady_clock::now();
@@ -116,14 +140,18 @@ public:
             else load_safetensors(path);
             memlog("weights");
             nslots = slots;
+            load_lora();
             allocate();
+            if (lora_n) { lora_t = Buf(tqllm_cuda::lora_scratch_floats(NBUF, lora_cmax, lora_rmax) * 4); lora_g = Buf(size_t(NBUF) * lora_rmax * 6); }
             memlog("buffers");
             if (tqllm::drafters(opt).dflash && gguf) load_dflash(opt.draft_model.c_str());
-            split_alloc_dev0();  // after the drafter: device 0 gets its own copy of the drafter features too
             memlog("drafter");
             calibrate_prefill();
+            smooth_prebuild();
             memlog("calibrate");
-            pc_on = (opt.prompt_cache || kv_cmp) && slots == 1;
+            // several slots: each keeps its own conversation; on by default there (owner 11-18: race in the competitor's
+            // setup, cache on; GB10 32K x 8 shared prefix read nothing again without --prompt-cache on)
+            pc_on = opt.prompt_cache_set ? opt.prompt_cache : (slots > 1 || kv_cmp);
             if (slots > 1 && !fmt_target) throw std::runtime_error("multiple slots need a quantized GGUF model (verify path)");
             parked.resize(size_t(slots));
             for (int s = 1; s < slots; ++s) {  // allocate slot s in the members, then park it; slot 0 stays active
@@ -135,6 +163,7 @@ public:
                 swap_seq(tmp);
                 parked[size_t(s)] = std::move(tmp);
             }
+            park_init(slots);
         } catch (...) {
             release_raw();
             throw;
@@ -145,8 +174,6 @@ public:
         parked.clear();  // KV stores return their pages, then the pool unmaps, while the stream still exists
         kv_seq.reset();
         kv_pool.reset();
-        kv_seq0.reset();  // layer split: device 0's store and pool
-        kv_pool0.reset();
         release_raw();
     }
 
@@ -163,6 +190,8 @@ public:
     uint32_t hidden() const override { return cfg.hidden; }
     uint32_t vocab() const override { return cfg.vocab; }
     uint32_t eos() const override { return eos_; }
+    // ignore_eos: decode to max_tokens through end-of-sequence tokens (no token id is UINT32_MAX)
+    void set_ignore_eos(bool on) override { stop_ = on ? UINT32_MAX : eos_; }
     uint32_t context() const override { return context_; }
     size_t kv_token_bytes() const override { return size_t(nslots) * kv_pool_layers() * size_t(kv_row_bytes(true) + kv_row_bytes(false)); }
     size_t kv_host_bytes() const override { return kv_pool ? kv_pool->bytes(KvTier::host) : 0; }
@@ -179,96 +208,51 @@ public:
         cmp_pos = 0, ring_used = 0;
         cmp_upload();
     }
-    void pc_drop() { pc_live = false, pc_snap = 0; }
-    void pc_copy(bool save);
+    void pc_drop() { pc_live = false, pc_snap = 0, pc_sys = 0, pc_anchor = 0; }
+    enum PcBuf { pc_last = 0, pc_system = 1, pc_turn = 2 };  // pc_host, pc_sys_host, pc_anchor_host
+    void pc_copy(bool save, int which = pc_last);
     // cache positions of prompt that can be kept (the recurrent state is set to match); the rest is prefilled
     uint32_t pc_match(const std::vector<uint32_t> & prompt);
+    // prompt tokens slot s would keep (no state change): the scheduler sends an agent's next turn to its slot
+    static uint32_t pc_shared(const std::vector<uint32_t> & seq, bool live, uint32_t snap, const std::vector<uint32_t> & prompt) {
+        const auto P = uint32_t(prompt.size());
+        auto shared = [&](uint32_t n) {
+            return n > 0 && n < P && n <= seq.size() && std::equal(seq.begin(), seq.begin() + n, prompt.begin());
+        };
+        if (live && shared(uint32_t(seq.size()))) return uint32_t(seq.size());
+        return shared(snap) ? snap : 0;
+    }
+    // with the system-message state and the turn anchor too: the longest that the prompt shares
+    static uint32_t pc_shared(const std::vector<uint32_t> & seq, bool live, uint32_t snap, uint32_t sys, uint32_t anchor,
+                              const std::vector<uint32_t> & prompt) {
+        return std::max({pc_shared(seq, live, snap, prompt), pc_shared(seq, false, sys, prompt), pc_shared(seq, false, anchor, prompt)});
+    }
+    // A failed request (tqserve): its slot's prompt cache may name tokens whose K/V or recurrent state a skipped kernel
+    // never wrote, so nothing of it is reused; the slot's next request prefills from position 0
+    void spec_abort(int s) override {
+        if (s < 0 || s >= nslots) return;
+        if (s == active) { pc_drop(); pc_seq.clear(); }
+        else { auto & p = parked[size_t(s)]; p.pc_live = false; p.pc_snap = 0; p.pc_sys = 0; p.pc_anchor = 0; p.pc_seq.clear(); }
+    }
+    bool share_kept(const std::vector<uint32_t> & prompt) override;
+    int lora_count() const override { return lora_n; }
+    void set_lora(const std::vector<float> & scales) override;
+    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override {
+        if (!pc_on || s < 0 || s >= nslots) return 0;
+        const auto & q = parked[size_t(s)];
+        const uint32_t own = s == active ? pc_shared(pc_seq, pc_live && !opt.exact, pc_snap, pc_sys, pc_anchor, prompt)
+                                         : pc_shared(q.pc_seq, q.pc_live && !opt.exact, q.pc_snap, q.pc_sys, q.pc_anchor, prompt);
+        return std::max(own, park_best(prompt, nullptr));  // a parked state resumes in any slot
+    }
     size_t kv_pool_layers() const { return size_t(std::count(cfg.full.begin(), cfg.full.end(), true)); }
 
 private:
     Config cfg;
     const EngineOptions opt;
-    uint32_t context_, eos_ = 0;
+    uint32_t context_, eos_ = 0, stop_ = 0;  // stop_: the token that ends a reply (eos_, or none with ignore_eos)
     cudaStream_t stream{};
     cudaStream_t side{};                // parallel branch for small independent matvecs (GDN b / a), graph-captured
     cudaEvent_t ev_fork{}, ev_join{};
-    // ---- Layer split across two GPUs (multi-GPU fork addition; TQLLM_SPLIT=K) ----
-    // Two stages: stage 0 runs layers [0, K) on CUDA device 1; stage 1, the "home" stage, runs [K, layers), the head,
-    // the sampling buffers and the DFlash2 drafter on CUDA device 0, and every public call starts and ends there. The
-    // members above and the scratch buffers of dev_bufs() always hold the current stage's objects; use_dev() parks them
-    // and brings the other stage's in, after making the new stage's stream wait for everything queued on the old one.
-    // Each layer's weights, KV rows and recurrent state live on its stage's device. A verify hands the residual rows,
-    // their norm partials and stage 0's DFlash2 features to stage 1 (cudaMemcpyPeerAsync; staged through host memory
-    // when the cards have no peer access). Without a split use_dev() does nothing.
-    int split_at = 0;  // 0: one device
-    int cur_dev = 0;   // the stage whose objects the members hold
-    // CUDA ordinal of each stage. The home stage runs on CUDA device 0: a thread that has never called cudaSetDevice
-    // (the server's request threads) is already there when it enters the engine, and use_dev() returns there.
-    int cuda_of[2] = {0, 0};
-    cudaEvent_t hop_ev{};  // recorded on the current stream when leaving a device
-    struct DevStash {
-        cudaStream_t stream{}, side{};
-        cudaEvent_t ev_fork{}, ev_join{}, hop{};
-        cublasHandle_t blas{};
-        std::vector<Buf> bufs;  // dev_bufs() order
-        std::unique_ptr<tqllm_cuda::Int8Gemm> i8;  // --prefill-int8 on: each GPU's own cuBLASLt handle and buffers
-        // tensor parallel only: each GPU's weight shards, KV (half the KV heads) and recurrent state (half the GDN heads)
-        std::vector<Layer> layer;
-        std::unique_ptr<KvMemory> kv_mem;
-        std::unique_ptr<KvPool> kv_pool;
-        std::unique_ptr<KvStore> kv_seq;
-        std::vector<KvRef> key_cache, value_cache;
-        std::vector<Buf> conv_state, rec_state, stash[2];
-        Buf mm_tab, mm_img;  // image input: each GPU's copy of the position table and the image rows
-        size_t mm_img_rows = 0;
-    };
-    DevStash dstash[2];
-    size_t i8_init[4] = {};  // the Int8Gemm::init arguments, for the other GPU's copy
-    // Tensor parallel (TQLLM_TP=1, fork addition; docs/design/tensor-parallel.md): every layer on both GPUs, each GPU
-    // half its heads / FFN rows; two all-reduces per layer through mapped host memory. 2 under TP, else 0.
-    int tp = 0;
-    void tp_setup(int slots);
-    void load_layer_tp(const GgufFile & f, Layer & L, uint32_t l, int rank);
-    void verify_body_tp(int n, int max_seq);
-    void verify_pair_tp(int nA, int seqA, const uint32_t * tokB, const int * posB, int nB, int seqB);
-    void tp_mix(uint32_t l, uint32_t attn_i, uint32_t lin_i, int n, int max_seq, int r);
-    void tp_ffn(uint32_t l, int n);
-    struct TpChunk { Buf x, m, px, feat, tokens, pos, rpos; };
-    TpChunk tp_pair[2];                       // [rank] the second chunk's buffers (verify_pair_tp)
-    __nv_bfloat16 * tp_hostp[2][2][2] = {};  // [chunk][rank][slot] pinned exchange buffers (copy engines)
-    __nv_bfloat16 * tp_recvp[2][2] = {};     // [chunk][rank]
-    cudaEvent_t tp_pmade[2][2][2] = {}, tp_pin[2][2][2] = {};
-    cudaStream_t tp_xin[2] = {};
-    std::unordered_map<uint64_t, cudaGraphExec_t> tp_graphs;  // verify segments per (GPU, layer, part, shape, slots)
-    int tp_graph_seq = 0;                                       // ... all for this KV bucket
-    std::unordered_map<uint64_t, cudaGraphExec_t> tp_commit_graphs;  // commit replays per (GPU, k, slots)
-    bool tp_hold = false;                // ffn_block stops before its closing residual add (the caller reduces first)
-    __nv_bfloat16 * tp_host[2][2] = {};  // [rank][parity] mapped host buffers, NBUF x hidden
-    __nv_bfloat16 * tp_recv[2] = {};     // [rank] device copy of the other GPU's partial (prefill: copy engines)
-    cudaStream_t tp_xout[2] = {};        // [rank] prefill: the copy out runs beside the main stream's copy in
-    cudaEvent_t tp_ready[2] = {};
-    cudaEvent_t tp_made[2][2] = {}, tp_used[2][2] = {};
-    // Tensor parallel verify steps (default; TQLLM_DEBUG=tp_nospin turns it off): counters in mapped host memory, [kind (0 made, 1 used)][rank][slot] plus an error word at 8;
-    // per GPU device shadows: [0, 4) this GPU's own counters' values, [4, 8) the next value it waits for (kind * 2 + slot)
-    uint32_t * tp_flags = nullptr;
-    uint32_t * tp_shadow[2] = {};
-    bool tp_spin_off = false;  // set after a timed-out wait: host-ordered exchanges from then on
-    std::unique_ptr<KvMemory> kv_mem0;  // device 0's KV memory / pool / store (attention layers below the split)
-    std::unique_ptr<KvPool> kv_pool0;
-    std::unique_ptr<KvStore> kv_seq0;
-    std::vector<int> lin_dev;  // device of each Gated DeltaNet layer (by linear-layer index)
-    int dev_of(uint32_t l) const { return tp ? cur_dev : split_at && int(l) >= split_at ? 1 : 0; }
-    std::vector<Buf *> dev_bufs();
-    void use_dev(int d, bool wait = true);  // wait: the new device's work follows everything queued so far
-    // Prefill chunk across the split, pipelined: stage 0 takes its tokens and positions straight from the caller's
-    // staged host memory and waits only until the previous chunk's rows have left it (pf_hop_done), so it runs chunk
-    // i + 1 while the home stage runs chunk i.
-    void split_prefill(const uint32_t * tokens, const int * pos_host, int n, int bucket);
-    cudaEvent_t pf_hop_done{};  // home stage: recorded after a prefill chunk's hop
-    void split_setup(int slots);  // reads TQLLM_SPLIT, refuses what the split does not run yet
-    void split_alloc_dev0();      // stage 0's copies of the scratch buffers allocate() and the drafter made on stage 1
-    void split_mirror_control();  // stage 1's control buffers (tokens, positions, tree / chain tables) -> stage 0
-    Buf & other_stage(Buf & b);  // the other stage's copy of a dev_bufs() member
     cudaStream_t moe_side{};             // --moe-host-mb decode: cold (host) experts overlap the hot ones, graph-captured
     cudaEvent_t moe_fork{}, moe_join{};
     std::vector<cudaStream_t> seg_side;  // batched verify: one branch per extra segment (per-slot GDN / attention)
@@ -292,7 +276,34 @@ private:
     bool quantized = false;
     bool fmt_target = false;     // target matrices come from a registered weight format (src/formats)
     Basis basis_ = Basis::Plain;  // how verify/prefill matmul inputs are prepared (from the target's weight format)
-    std::vector<Layer> layer;
+    std::vector<Layer> layer;  // full size; a --split layer rank loads only lr_ (the others stay empty)
+    std::shared_ptr<TpComm> tp_;
+    LayerRange lr_;
+    // --split layer: hidden rows [n][H] and their sum-of-squares partials cross the boundary, each DFlash2 target layer's
+    // rows go from the rank that owns it; the ops are qwen35::split_step_ops (tests/qwen35_rules.cpp). With one sequence
+    // (head_only_) the head, MTP, drafter and sampling run on the last rank, which sends the block to verify and the picked
+    // tokens (from_last); otherwise (--np > 1, rows_all) the last rank's rows go back to every rank and all run the head.
+    std::vector<LayerRange> ranges_;  // every rank's
+    bool head_only_ = false, last_rank_ = true;
+    bool rows_all = false;  // this forward's head output is read on every rank (Engine::verify, step, drafter_features)
+    // the forward sends no feature rows: a head_only decode step (feats_to_last after the picks), or a prefill chunk whose
+    // rows the drafter's K/V ring never holds
+    bool feat_none = false;
+    Buf d_ctl;              // from_last's message
+    qwen35::HeadPlan split_head(qwen35::SplitStep s) const {
+        return tp_ ? qwen35::head_plan(s, tp_->rank(), tp_->world(), head_only_) : qwen35::HeadPlan{};
+    }
+    // the trunk ops before (`after` false) or after this rank's layers
+    void split_trunk(bf16 * X, int n, bool after);
+    // head_only decode: the first `rows` columns of each target layer's features, owner -> last rank (after the picks)
+    void feats_to_last(int rows);
+    // the last rank's ints on every rank (blocks to verify, picked tokens); the other ranks wait for them
+    void from_last(std::vector<uint32_t> & v);
+    // tree step: the last rank's n tree columns (tokens, parents, depths on the device) on every rank; returns n
+    int tree_from_last(int n);
+    // one verify forward for the spec loop: under head_only_ the head output is on the last rank only
+    void verify_tokens(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next);
+    int split_min(int v);  // the smallest of every rank's v (sizes taken from free memory must agree)
     std::unique_ptr<KvMemory> kv_mem;  // declared before every KvStore so stores return their pages first
     std::unique_ptr<KvPool> kv_pool;
     std::unique_ptr<KvStore> kv_seq;   // the active slot's KV rows; key_cache / value_cache view them per attention layer
@@ -309,19 +320,87 @@ private:
     int cmp_layer = -1, ring_used = 0, ring_end = 0;  // the ring is written at position % kRing; newest row before ring_end
     std::vector<int> cmp_r;  // per attention layer; the middle ones lose most to compaction and keep twice the rows
     int64_t cmp_pos = 0, cmp_max = 0;  // cmp_max: positions the stand-in buffers can cover
-    // Prompt reuse (one slot): the cache holds pc_seq. With pc_live the recurrent state is at pc_seq.size(); pc_host
+    // Prompt reuse (per slot, swapped with it): the cache holds pc_seq. With pc_live the recurrent state is at pc_seq.size(); pc_host
     // holds the state at pc_snap, a prefill chunk boundary kTail tokens before the last prompt's end, for a prompt that
     // shares only that much (a chat template re-renders the previous answer without its think tags).
     static constexpr uint32_t kTail = 64;
+    static constexpr uint32_t kSysKeep = 4096;  // a system message this long keeps its own state (kept_state_sys)
     bool pc_on = false, pc_live = false;
     uint32_t pc_snap = 0;
     std::vector<uint32_t> pc_seq;
     std::unique_ptr<HostBuf> pc_host;
+    // a second kept state at the end of a long system message (prefill_chunk.hpp kept_state_sys): requests that share the
+    // system prompt but not the user message resume there (GB10 27B, 8 x 32K system prompt: each read it again)
+    uint32_t pc_sys = 0;
+    std::unique_ptr<HostBuf> pc_sys_host;
+    // the turn anchor (prefill_chunk.hpp kept_state_turn): the first message after the last user message, where the next
+    // user turn's prompt parts from this one when the template drops earlier reasoning (issue 82)
+    uint32_t pc_anchor = 0;
+    std::unique_ptr<HostBuf> pc_anchor_host;
+    uint32_t user_tok_ = ~0u, result_tok_ = ~0u;  // "<|im_start|>user", and a tool result's "<tool_response>" after it
+    uint64_t pc_conv = 0, conv_clock = 0;  // the active slot's conversation (0: none kept)
+    std::set<uint64_t> shared_convs_;  // park entries lent by share_kept: a resume copies them and leaves them parked
+    uint32_t im_start_ = ~0u;  // the chat template's message-start token (prefill chunks restart there)
+    // kept states parked outside the slots (ConversationStateStore "local": the prompt park's rules): a slot handed to another
+    // conversation parks its kept state (KV rows [0, snap) of this rank's attention layers + the drafter's K/V in one part, the
+    // recurrent state at snap in another); the next turn of that conversation picks it up into whichever slot it gets
+    // the drafter's K/V rows that go with a kept state: its whole ring, else positions [0, snap)
+    size_t dfl_park_bytes(uint32_t snap) const {
+        if (!dfl.present || dfl_kc.empty()) return 0;
+        return size_t(dfl.ring ? uint32_t(dfl.ring) : snap) * size_t(dfl.kvheads) * dfl.hd * 2;
+    }
+    // a part's host buffer: handed back to the engine (get_deleter) or, when the store drops it, to park_pool_ (KV) / freed
+    struct ParkBuf { size_t cap = 0; std::unique_ptr<HostBuf> buf; };
+    using ParkPool = std::vector<ParkBuf>;
+    struct ParkOwn {
+        HostBuf * buf = nullptr; size_t cap = 0; std::shared_ptr<ParkPool> pool;
+        void operator()(void *) { if (!buf) return; if (pool) pool->push_back({cap, std::unique_ptr<HostBuf>(buf)}); else delete buf; buf = nullptr; }
+    };
+    std::unique_ptr<ConversationStateStore> park_;
+    std::shared_ptr<ParkPool> park_pool_ = std::make_shared<ParkPool>();  // KV buffers of dropped states, reused by park_out
+    std::string model_path_;
+    std::string state_layout(uint32_t snap) const;
+    std::string lora_layout() const;  // "|lora=s0,s1,..." when runtime LoRA adapters are loaded, else empty
+    size_t kept_kv_bytes(uint32_t snap) const;
+    std::unique_ptr<StateBlob> kept_blob(bool move_state, bool sys = false);  // the active slot's kept state (sys: the system-message one); move_state: pc_host goes into it
+    void restore_kept(StateBlob & b, bool take_state);       // into the active slot; take_state: its pc_host part is taken back
+    void park_init(int slots);
+    void park_out();
+    void park_swap(const std::vector<uint32_t> & prompt);
+    uint32_t park_best(const std::vector<uint32_t> & prompt, uint64_t * conv) const;
     std::vector<Buf> q_ring, cmp_k, cmp_v, cmp_b;
     std::vector<tqllm_cuda::KvCompactSeg> cmp_seg;
     Buf d_cmp_i, d_stage_off, cmp_scratch, cmp_split;  // d_cmp_i: [start position, stand-in rows]; d_stage_off: [K, V] bytes
     cusolverDnHandle_t solver{};
     std::vector<KvRef> key_cache, value_cache;
+    // QSA (qwen35_qsa.cuh): sparse attention of verify rows past `from` keys when the file carries indexers. One slot,
+    // BF16 KV, two-part verify attention; anything else stays dense (qsa_setup logs why).
+    struct QsaLayer {
+        const __half * w = nullptr;  // [4 x 128 query | 128 key][hidden]
+        const float * q_norm = nullptr, * k_norm = nullptr, * block_norm = nullptr;
+        std::unique_ptr<HostBuf> tok;  // token keys [context][128] FP16 (pinned host memory, read by the pooling kernel)
+        Buf blocks;                    // block keys [context / 4][128]
+    };
+    struct Qsa {
+        bool on = false;
+        int file_from = 0, from = 0;  // rows whose split point is >= from are sparse
+        int max_blocks = 0;
+        std::vector<QsaLayer> layer;  // per attention layer; empty: no indexers in the file
+        Buf xu, proj, q, bits, sel, mass;
+        Buf tail_off;  // staged host KV tail: [K, V] first byte of the last evicted granule (sparse blocks stage back only that)
+        Buf mark;      // staged host KV tail: [max_blocks] block marks + 1 call tag (qsa27_stage_selected)
+        QsaPlan plan;   // token keys and block keys of the cache so far
+        int mode = 0;   // the verify block being launched: 0 dense, 1 every row sparse, 2 it crosses `from`
+        const int32_t * cur = nullptr;  // the selection of the attention layer that runs next (attn_core)
+        int mass_left = 0;              // TQLLM_DEBUG=qsa_mass: sparse steps still to report
+    } qsa;
+    void qsa_load(const GgufFile & f);
+    void qsa_setup();
+    // before a verify launch writes n positions at pos: the block's mode and the block keys its rows may pick from
+    void qsa_plan(uint32_t pos, int n);
+    // one attention layer of a verify block: token keys of its n rows; sparse blocks also get their rows' selections
+    void qsa_index(const Layer & L, uint32_t attn_i, int n, const int * dpos, const int * dep);
+    void qsa_mass_report(uint32_t attn_i);
     std::vector<Buf> conv_state, rec_state;
     Buf x, norm, resid, mix, gate, up, act, logits_buf, token, part, xq, xs, xf, part_x, part_m, amax;
     Buf t_in, t_qg, t_q, t_k, t_v, t_o, t_qkv, t_qkvc, t_z, t_a, t_b, t_core, t_gn;
@@ -460,26 +539,16 @@ private:
     // of per-part formats ({} when the types cannot be combined: the caller falls back to separate matrices).
     std::vector<std::unique_ptr<WeightFormat>> composites;
     Mat g_cat(const GgufFile & f, const std::vector<std::pair<std::string, int>> & parts, int cols);
-    // Tensor parallel (fork addition, docs/design/tensor-parallel.md): a shard of a tensor, cut from the raw GGUF bytes
-    // before the format loads it. Ranges are [begin, end) in rows / columns; column bounds sit on block boundaries.
-    using Ranges = std::vector<std::pair<int, int>>;
-    static std::vector<char> tp_slice(const std::vector<char> & raw, uint32_t type, int rows, int cols, const Ranges & rr,
-                                      const Ranges & cr);
-    Mat g_mat_cut(const GgufFile & f, const std::string & name, int rows, int cols, const Ranges & rr, const Ranges & cr);
-    struct CutPart {
-        std::string name;
-        int rows;
-        Ranges rr;  // the rows this rank keeps
-    };
-    Mat g_cat_cut(const GgufFile & f, const std::vector<CutPart> & parts, int cols);
-    const float * g_f32_cut(const GgufFile & f, const std::string & name, int rows, int row_len, const Ranges & rr);
 
     const float * g_f32(const GgufFile & f, const std::string & name, uint64_t n);
 
     void load_gguf(const GgufFile & f);
 
-    // Gated DeltaNet state is double-buffered per layer: the current state is slot `cur`; verify() writes the state
-    // after all n tokens to the other slot and commit(k) either flips `cur` (k == n) or replays k tokens into it.
+    // Gated DeltaNet conv state is double-buffered per layer: the current state is slot `cur`; verify() writes the state
+    // after all n tokens to the other slot and commit(k) flips `cur` (replaying k tokens into it when k < n).
+    // The recurrent state (3.1 MB per layer in FP32) has one buffer: verify() updates it in place only when its block is
+    // always committed whole (gdn_whole); otherwise it leaves it untouched and commit(k) replays the k accepted tokens
+    // in place, from the inputs kept in v_stash (the same kernel arithmetic, so the same bits as the verify's own state).
     static constexpr int NVER = TQLLM_VERIFY_COLUMNS, NSLOT = 2;
     // prefill chunk: the verify graph over NPF prompt tokens, projections as one GEMM (weights read once per chunk).
     // Larger chunks amortise the per-chunk FP16 weight dequant; the size follows the context budget (buffer memory).
@@ -488,14 +557,17 @@ private:
     static_assert(NVER >= 8 && NVER <= 16);
     int cur = 0;
     bf16 * conv_slot(uint32_t lin, int slot) { return conv_state[lin * NSLOT + (slot % NSLOT)].as<bf16>(); }
-    float * rec_slot(uint32_t lin, int slot) { return rec_state[lin * NSLOT + (slot % NSLOT)].as<float>(); }
+    void * rec_buf(uint32_t lin) { return rec_state[lin].p; }
+    bool gdn_f16() const { return opt.gdn_state_f16; }  // --gdn-state f16
+    // blocks committed whole: one token (decode) and prefill chunks (no stash to replay from)
+    static bool gdn_whole(int n) { return n == 1 || n > NVER; }
 
     size_t conv_bytes() const { return size_t(cfg.conv_k - 1) * (2 * cfg.lin_kheads * cfg.lin_dk + cfg.lin_vheads * cfg.lin_dv) * 2; }
-    size_t rec_bytes() const { return size_t(cfg.lin_vheads) * cfg.lin_dk * cfg.lin_dv * 4; }
+    size_t rec_bytes() const { return size_t(cfg.lin_vheads) * cfg.lin_dk * cfg.lin_dv * (gdn_f16() ? 2 : 4); }
     void reset_state();
 
     // RoPE scaling from the CLI, else the GGUF; the tables are global to the qwen35 kernels (one model per process).
-    void set_rope(bool log = true);  // log false: load the table on the current device again (layer split)
+    void set_rope();
 
     // Per-sequence KV and Gated DeltaNet state of the active slot.
     void alloc_seq_state();
@@ -505,6 +577,8 @@ private:
     Buf v_x, v_m, v_r, v_np, v_in, v_o, v_core, v_act, v_xh, v_xf, v_px, v_pm, v_logits, v_tok, v_amax, v_q, v_qkvc, v_part;
     Buf moe_counts, moe_groups;
     Buf moe_logits, moe_ids, moe_weights, moe_shared_weights, moe_gate, moe_up, moe_act, moe_out, moe_shared;
+    static constexpr int kMoeDedupMax = 1024;  // assignments per moe_dedup_maps call
+    Buf moe_iota, moe_dgu, moe_ddn;            // verify-block dedup: identity slot map, gate/up and down group maps
     Buf moe_hot_ids, moe_cold_ids, moe_counts2, moe_groups2;  // --moe-host-mb split
     Buf moe_xids;  // decode ids widened by the fused shared expert (no split)
     // --moe-host-mb decode: routed cold experts copied to the device (gate, up, down; weights and scales) before their
@@ -528,6 +602,7 @@ private:
     void alloc_moe_stage();
     Buf moe_prof; std::string moe_prof_path;  // TQLLM_DEBUG=moe_profile: routing counts [L][E]
     void moe_profile_write();
+    void moe_dump(long layer, const char * what, const void * dev, size_t bytes, int n);
     // per Gated DeltaNet layer: [n][mix rows] projected inputs of a verify (replayed at commit), double-buffered so a
     // deferred commit (tree mode) can replay the previous step's path while the next verify writes the other buffer
     std::vector<Buf> v_stash2[2];
@@ -553,13 +628,35 @@ private:
     const __half * h8_dev_s = nullptr;
     cudaGraphExec_t dfl_graph = nullptr;  // captured dflash_draft body (K/V ring mode)
     Buf sp_norm, sp_codes, sp_packed, sp_message, sp_delta, sp_raw, sp_rms, sp_predcodes, sp_predpv, sp_refmsg, sp_refdelta, sp_refined, sp_part;
-    Buf head4, head4s;  // draft-only 4-bit copy of head8 (DFlash2 full-vocabulary draft head)
+    Buf head4, head4s;  // first-pass copy of head8: 4-bit u4h (codes, (scale, min) pairs), or k3 with head_k3 (codes, records)
+    // TQLLM_DEBUG=head3: the first pass in 3 bits (k3, 0.58 GB instead of 0.80 GB for Qwen3.8); sampling stays exact
+    // through HeadSampler's screen, greedy keeps the top-16 shortlist
+    bool head_k3 = tqllm::debug_on("head3");
+    HeadSampler::FirstPass head_fp() const {
+        return !head4.p ? HeadSampler::FirstPass::Exact : head_k3 ? HeadSampler::FirstPass::K3 : HeadSampler::FirstPass::U4h;
+    }
+    // first-pass logits of rows [0, rows) (or the rows rid[0 .. rows)) of head4 for n FP16 inputs
+    void head4_mv(const __half * x, float * y, int rows, int n, const uint32_t * rid = nullptr) {
+        const int H = int(cfg.hidden);
+        if (head_k3) {
+            if (rid) tqllm_cuda::k3_matvec_ids(head4.as<uint8_t>(), head4s.as<uint8_t>(), rid, x, y, rows, H, n, stream);
+            else tqllm_cuda::k3_matvec(head4.as<uint8_t>(), head4s.as<uint8_t>(), x, y, rows, H, n, stream);
+        } else {
+            if (rid) tqllm_cuda::u4h_matvec_ids(head4.as<uint8_t>(), head4s.as<__half2>(), rid, x, y, rows, H, n, stream);
+            else tqllm_cuda::u4h_matvec(head4.as<uint8_t>(), head4s.as<__half2>(), x, y, rows, H, n, stream);
+        }
+    }
     Buf h2_vals, h2_idx, h2_scr;  // two-stage verify head (default; TQLLM_HEAD8=1 opts out)
-    // Sampling (temperature > 0): the head also returns each column's top-16 ids with exact logits (token_sampling.hpp)
+    // Sampling (temperature > 0): the head also returns each column's top-16 ids with exact logits; HeadSampler turns them,
+    // the first-pass logits and their error bounds into exact draws over the whole vocabulary (head_sampler.hpp)
     SamplingParams samp;
+    HeadSampler hs;
     // DFlash generation in progress (spec_begin / spec_advance / spec_finish).
     struct Gen {
         std::vector<uint32_t> out, hist;  // hist: the prompt (prompt-lookup drafting reads hist + out)
+        // copy drafts (token tree without --lookup): prompt + the first `copied` output tokens
+        tqllm::SuffixCopy copy{tqllm::SuffixCopyOptions{4, tqllm::kCopyFirstMatch, 64, 64}};
+        size_t copied = 0;
         std::vector<uint32_t> mtp_draft;
         bool native_mtp = false;
         uint32_t P = 0, count = 0, pos = 0, pending = 0;
@@ -581,6 +678,15 @@ private:
         SamplingParams samp;
         std::mt19937_64 rng{0};
         Gen gen;
+        bool pc_live = false;
+        uint32_t pc_snap = 0;
+        std::vector<uint32_t> pc_seq;
+        std::unique_ptr<HostBuf> pc_host;
+        uint32_t pc_sys = 0;
+        std::unique_ptr<HostBuf> pc_sys_host;
+        uint32_t pc_anchor = 0;
+        std::unique_ptr<HostBuf> pc_anchor_host;
+        uint64_t pc_conv = 0;
     };
     std::vector<SeqState> parked;  // parked[s] holds slot s while it is not active
     int active = 0, nslots = 1, NB = NVER;
@@ -607,8 +713,6 @@ private:
     void swap_seq(SeqState & s);
     std::mt19937_64 rng{0};
     Buf s_id, s_lg, s_scr;
-    std::vector<uint32_t> h_sid;
-    std::vector<float> h_slg;
     bool sampling() const { return samp.temperature > 0.f; }
     bool batch_topk = false;  // batched verify with at least one sampling slot: every column returns its top-16
     bool want_topk() const { return batch_topk || sampling(); }
@@ -628,12 +732,26 @@ private:
     std::unique_ptr<tqllm_cuda::Fp8Gemm> fp8;  // --prefill-fp8 on (sm_89+): FP8 prefill GEMMs
     std::unique_ptr<tqllm_cuda::Int8Gemm> i8;  // --prefill-int8 on (Ampere): int8 prefill GEMMs into gemm_c as int32
     bool i8_used = false;
+    // int8 SmoothQuant (the int8 path's default; TQLLM_DEBUG=i8_nosmooth for plain per-token activations): per gemm_rows
+    // call, x / s and w * s with s from the column abs-max of x (sm_ax) and of w (sm_aw, built once per matrix)
+    Buf sm_ax, sm_s;
+    std::map<const void *, Buf> sm_aw;
+    bool sm_on = false;
+    bool smooth_setup(const Mat & m, int n);
+    const float * smooth_aw(const Mat & m);  // nullptr: no smoothing for this matrix
+    void smooth_prebuild();
+    // TQLLM_DEBUG=calib_dump (calib_dump.hpp): the prefill inputs of chosen layers to disk, for weight quantisers
+    void calib_dump(const Mat & m, int n, Basis in);
+    bool cd_pause = false, cd_inner = false;  // load-time prefill calibration; inside mm_h (already written)
+    std::map<std::string, long long> cd_tok;
     Buf fp8_sw;                     // row scales of the current gemm_rows output, [ldo]
     bool fp8_x_ready = false, fp8_used = false;
     size_t prefill_room = 0;        // free device memory after the device-resident KV (chunk rule)
     Buf gemm_w, gemm_c, blas_ws;  // prefill cuBLAS path: FP16 weight scratch, FP32 output, capture-safe workspace  // prefill chunks (n > NVER): run the LM head only on the final chunk
     Buf v_feat, feat1, d_x, d_r, d_a, d_b, d_dyn, d_dynf, d_te, d_gate, d_vals, d_idx, d_cand, d_score, d_pos, d_tok, d_kv, d_inj_g, d_inj_kv,
         d_topk;
+    Buf dd_t, dd_act, dd_q, dd_o, dd_part;  // DFlash2 drafter block scratch at the drafter's widths
+    size_t xh_cols = 0;  // columns per row of v_xh
     Buf dfl_part, ds_t, ds_act, ds_q, ds_o;  // DSpark drafter attention partials and block scratch
     uint32_t * h_tok = nullptr;  // pinned staging for the graph inputs
     int * h_pos = nullptr;
@@ -660,13 +778,60 @@ private:
         if (dbg_graphs) {
             size_t fr = 0, tot = 0;
             cudaMemGetInfo(&fr, &tot);
-            std::fprintf(stderr, "graph miss family %d key %016llx (cached %zu, evictions %zu, free %zu MB)\n", family,
-                         (unsigned long long) key, glru.size(), glru.evictions(), fr >> 20);
+            // graph-owned memory (allocations made inside captures) stays reserved by the driver after its execs are
+            // destroyed until cudaDeviceGraphMemTrim; the stream-ordered pool keeps freed blocks until trimmed
+            int dev = 0; cudaGetDevice(&dev);
+            unsigned long long g_res = 0, g_used = 0; size_t p_res = 0; cudaMemPool_t pool = nullptr;
+            cudaDeviceGetGraphMemAttribute(dev, cudaGraphMemAttrReservedMemCurrent, &g_res);
+            cudaDeviceGetGraphMemAttribute(dev, cudaGraphMemAttrUsedMemCurrent, &g_used);
+            if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess) {
+                uint64_t r = 0; cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &r); p_res = size_t(r);
+            }
+            std::fprintf(stderr, "graph miss family %d key %016llx (cached %zu, evictions %zu, free %zu MB; graph memory "
+                         "reserved %llu / used %llu MB, pool reserved %zu MB)\n", family, (unsigned long long) key, glru.size(),
+                         glru.evictions(), fr >> 20, g_res >> 20, g_used >> 20, p_res >> 20);
         }
         return glru.insert(
             family, key, [&] { return tqllm::instantiate_graph(tqllm::capture_graph(stream, body)); },
             [&] { size_t fr = 0, tot = 0; return graph_keep && cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < graph_keep; },
-            [&] { cudaStreamSynchronize(stream); }, [](cudaGraphExec_t g) { cudaGraphExecDestroy(g); });
+            [&] { cudaStreamSynchronize(stream); }, [this](cudaGraphExec_t g) { drop_graph(g); });
+    }
+    // verify graphs with the host KV tail: captured once, the staging copies' memcpy nodes kept and updated in place
+    template <class Body>
+    cudaGraphExec_t cached_verify_graph(int family, uint64_t key, Body && body) {
+        if (lora_now()) key ^= uint64_t(1) << 48;  // free in verify keys (n < 256); batch keys are hashes
+        if (!kv_staged) return cached_graph(family, key, std::forward<Body>(body));
+        key = (key ^ tqllm::qwen35::stage_graph_kind(stage_plan())) * 1099511628211ull;
+        cudaGraphExec_t e = glru.find(family, key);
+        if (!e)
+            e = glru.insert(
+                family, key,
+                [&] {
+                    stage_capture.clear();
+                    cudaGraph_t g = tqllm::capture_graph(stream, body);
+                    cudaGraphExec_t x = nullptr;
+                    if (const cudaError_t r = cudaGraphInstantiate(&x, g, 0); r != cudaSuccess) {
+                        cudaGraphDestroy(g);
+                        throw std::runtime_error(std::string("graph instantiate: ") + cudaGetErrorString(r));
+                    }
+                    stage_graphs[x] = {g, stage_capture, stage_plan()};
+                    return x;
+                },
+                [&] { size_t fr = 0, tot = 0; return graph_keep && cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < graph_keep; },
+                [&] { cudaStreamSynchronize(stream); }, [this](cudaGraphExec_t g) { drop_graph(g); });
+        if (auto it = stage_graphs.find(e); it != stage_graphs.end()) {
+            const auto s = stage_plan();
+            if (s != it->second.plan) {
+                for (const auto & sn : it->second.nodes) {
+                    void * d = nullptr; const void * src = nullptr; size_t n = 0;
+                    stage_copy(s, sn.layer, sn.key, &d, &src, &n);
+                    ck(cudaGraphExecMemcpyNodeSetParams1D(e, sn.node, d, src, n, cudaMemcpyHostToDevice));
+                }
+                it->second.plan = s;
+                ++stage_updates;
+            }
+        }
+        return e;
     }
     // TQLLM_DEBUG=stageprof: verify blocks run eagerly with a stream sync after every stage; per-stage wall time (kernel +
     // its launch latency in isolation) is printed with the per-step profile. Perturbs the step; for attribution only.
@@ -682,9 +847,36 @@ private:
     double last_prefill_ms = 0;
     std::chrono::steady_clock::time_point dec_log_tp;  // last TQLLM_DEBUG=decode progress print
 
-    // v_xh holds the input prepared in `in` (the model's basis unless a caller prepared its own)
+    // v_xh holds the input prepared in `in` (the model's basis unless a caller prepared its own); + the matrix's LoRA
     void mm_h(const Mat & m, bf16 * out, int n) { mm_h(m, out, n, basis_); }
-    void mm_h(const Mat & m, bf16 * out, int n, Basis in);
+    void mm_h(const Mat & m, bf16 * out, int n, Basis in) {
+        mm_h_base(m, out, n, in);
+        if (!lora_of.empty()) lora_mm(m, out, n);
+    }
+    void mm_h_base(const Mat & m, bf16 * out, int n, Basis in);
+    // Runtime LoRA (--lora, lora.hpp): per adapted layer matrix, each adapter's A (stored in the matrix's input basis, so
+    // it reads the same prepared v_xh) and B (alpha / rank folded in). Scales live on the device per slot and adapter
+    // (d_lscale [nslots][lora_n]); captured graphs read them at run time, so a new scale needs no recapture. Whether the
+    // adapter kernels run at all (some scale of the verify's slots nonzero) is part of the graph key (lora_now).
+    // row0 / rows: the adapted part's output rows inside a matrix the load fused (ffn_gate / ffn_up in w_gu, attn_q / k / v in
+    // w_mix), the whole matrix otherwise
+    struct LoraPiece { int adapter = 0, rank = 0, row0 = 0, rows = 0; Buf a, b, a16, b16; };  // a16 / b16: copies for the prompt GEMMs
+    std::unordered_map<const Mat *, std::vector<LoraPiece>> lora_of;
+    int lora_n = 0, lora_rmax = 0, lora_cmax = 0;
+    std::vector<std::vector<float>> lora_slot;  // [slot][adapter]: host copy of d_lscale
+    Buf d_lscale, lora_t, lora_g;               // lora_t: A x partials of one matrix (lora_scratch_floats); lora_g: the GEMM path's t + tb
+    void load_lora();
+    bool lora_on(int slot) const {
+        for (float v : lora_slot[size_t(slot)]) if (v != 0.f) return true;
+        return false;
+    }
+    bool lora_now() const {  // the verify being built (segs, else the active slot) runs any adapter
+        if (lora_of.empty()) return false;
+        if (segs.empty()) return lora_on(active);
+        for (const auto & g : segs) if (lora_on(g.slot)) return true;
+        return false;
+    }
+    void lora_mm(const Mat & m, bf16 * out, int n);
     // Prefill dispatch by memory traffic (prefill_path.hpp): short chunks of formats without a native GEMM no longer pay
     // the per-chunk FP16 dequantisation of every weight.
     std::map<const WeightFormat *, PrefillCross> pf_cross;  // measured per format at load (calibrate_prefill)
@@ -742,11 +934,6 @@ public:
         ck(cudaStreamSynchronize(stream));
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("CUDA kernel launch failed: ") + cudaGetErrorString(e));
-        if (tp_flags && *reinterpret_cast<volatile uint32_t *>(tp_flags + 8)) {  // a tensor-parallel exchange wait timed out
-            tp_flags[8] = 0;
-            tp_spin_off = true;
-            throw std::runtime_error("tp: an exchange wait timed out; this request failed, later ones order the exchanges from the host");
-        }
     }
     bool full_logits = tqllm::debug_value("full_head") != nullptr;  // TQLLM_DEBUG=full_head: full-vocabulary int8 head, the reference for the shortlist
     void set_full_logits(bool on) override { full_logits = on; }
@@ -760,6 +947,23 @@ public:
     // every KV write of n positions at pos: staging window (host tail) or the device-resident TqCache bookkeeping
     void kv_track(uint32_t pos, int n);
     void kv_prefetch(uint32_t a);
+    std::array<int64_t, 4> stage_plan() const;
+    // one staging copy (layer a's K or V) of a plan: a range of the host copy into the same range of the staging buffer, or a
+    // 16-byte copy into a scratch pair when nothing is staged (a captured memcpy node exists for every layer either way)
+    void stage_copy(const std::array<int64_t, 4> & s, uint32_t a, bool key, void ** dst, const void ** src, size_t * n) const;
+    // host KV tail staged by the copy engine inside captured verify graphs: each graph keeps its memcpy nodes, updated in
+    // place (cudaGraphExecMemcpyNodeSetParams1D) when the plan changes (every few tokens as the device window slides)
+    struct StageNode { cudaGraphNode_t node; uint32_t layer; bool key; };
+    struct StageGraph { cudaGraph_t graph = nullptr; std::vector<StageNode> nodes; std::array<int64_t, 4> plan{}; };
+    std::unordered_map<cudaGraphExec_t, StageGraph> stage_graphs;
+    std::vector<StageNode> stage_capture;  // kv_prefetch's nodes during a capture
+    Buf stage_dummy_dev;
+    void * stage_dummy_host = nullptr;
+    uint64_t stage_updates = 0;
+    void drop_graph(cudaGraphExec_t g) {
+        if (auto it = stage_graphs.find(g); it != stage_graphs.end()) { cudaGraphDestroy(it->second.graph); stage_graphs.erase(it); }
+        cudaGraphExecDestroy(g);
+    }
 
     void verify_async(const uint32_t * tokens, const int * pos_host, int n, uint32_t pos,
                       uint32_t * next, bool copy_all) {
@@ -788,9 +992,10 @@ public:
         // captured graphs bake in the slot's cache and state pointers, so the slot is part of the key
         const uint64_t key = (uint64_t(n) << 40) | (uint64_t(cur) << 32) | bucket | (uint64_t(n > NVER && prefill_final) << 63) |
                              (uint64_t(sampling()) << 62) | (uint64_t(active) << 54) | (uint64_t(tree_step) << 53) |
-                             (uint64_t(sp) << 52);
-        if (tp) {  // tensor parallel (fork addition): eager, both GPUs interleaved
-            verify_body_tp(n, int(bucket));
+                             (uint64_t(sp) << 52) | (uint64_t(qsa.mode) << 50) | (uint64_t(rows_all) << 61) |
+                             (uint64_t(feat_none) << 46);
+        if (qsa.mode && qsa.mass_left > 0) {
+            verify_body(n, int(bucket));
         } else if (stage_prof && n <= NVER && !mm_chunk && segs.empty()) {
             ck(cudaStreamSynchronize(stream));
             stage_on = true;
@@ -802,20 +1007,9 @@ public:
         } else if (n > NVER || mm_chunk) {
             // prefill chunks run eagerly: their sizes and positions vary per prompt, so cached graphs would grow without
             // bound (~12 MB each; a 2-slot server OOMed after ~800 requests), and launch cost is negligible at this size
-            if (split_at && !mm_chunk && tokens && gen.rdelta == 0) split_prefill(tokens, pos_host, n, int(bucket));
-            else verify_body(n, int(bucket));
-        } else if (split_at) {
-            // layer split: one captured graph per GPU, the hand-off between them outside the graphs
-            use_dev(0);
-            split_mirror_control();
-            ck(cudaGraphLaunch(cached_graph(kGraphVerify, key | (uint64_t(1) << 58), [&] { verify_body(n, int(bucket), 0); }),
-                               stream));
-            use_dev(1);
-            split_hop(n);
-            ck(cudaGraphLaunch(cached_graph(kGraphVerify, key | (uint64_t(2) << 58), [&] { verify_body(n, int(bucket), 1); }),
-                               stream));
+            verify_body(n, int(bucket));
         } else {
-            ck(cudaGraphLaunch(cached_graph(kGraphVerify, key, [&] { verify_body(n, int(bucket)); }), stream));
+            ck(cudaGraphLaunch(cached_verify_graph(kGraphVerify, key, [&] { verify_body(n, int(bucket)); }), stream));
         }
         if (next) {
             const auto * src = v_tok.as<uint32_t>() + (copy_all || n > NVER ? 0 : n - 1);
@@ -824,28 +1018,6 @@ public:
         last_n = n;
     }
 
-    // Tensor parallel prefill (fork addition): chunk A = nA tokens at pos and chunk B = the next nB in one pass
-    // (verify_pair_tp). tokB / posB: the caller's pinned staging. The caller commits nA, then nB.
-    void verify_pair_async(const uint32_t * tokA, const int * posA, int nA, const uint32_t * tokB, const int * posB, int nB,
-                           uint32_t pos, uint32_t * next) {
-        join_commit();
-        if (pos == 0) reset_state(), pc_drop();
-        kv_track(pos, nA);
-        kv_track(pos + uint32_t(nA), nB);
-        flush_pending();
-        vpar = vdep = nullptr;
-        auto bucket = [&](uint32_t end) {
-            uint32_t b = 256;
-            while (b < end) b *= 2;
-            return int(dfl.dspine ? context_ : std::min(b, context_));
-        };
-        ck(cudaMemcpyAsync(v_tokens.p, tokA, size_t(nA) * 4, cudaMemcpyHostToDevice, stream));
-        ck(cudaMemcpyAsync(v_pos.p, posA, 2 * sizeof(int), cudaMemcpyHostToDevice, stream));
-        ck(cudaMemcpyAsync(v_rpos.p, posA, 2 * sizeof(int), cudaMemcpyHostToDevice, stream));
-        verify_pair_tp(nA, bucket(pos + uint32_t(nA)), tokB, posB, nB, bucket(pos + uint32_t(nA + nB)));
-        if (next) ck(cudaMemcpyAsync(next, v_tok.p, 4, cudaMemcpyDeviceToHost, stream));
-        last_n = nA;
-    }
     // ---- shared multi-token layer pieces (verify and MTP) ----
     // Full-attention token mixer on n tokens: XH holds the normalised, rotated input; result (pre-residual) -> M.
     // `li` >= 0 (batched verify): attention layer index; each segment then uses its own slot's cache instead of kc / vc.
@@ -924,8 +1096,11 @@ public:
         if (!part) part = v_part.as<float>();
         const bool cmp = kv_cmp && cmp_layer >= 0;
         if (cmp) tqllm_cuda::q_ring_write(Q, n, nh * hd, dpos, kRing, q_ring[size_t(cmp_layer)].as<bf16>(), stream);
-        kvf->write_and_attend({K0, rows, n, kc, vc, dpos, nh, kvh, hd, NVER, mq_split, int64_t(context_), Q, O, part,
-                               1.f / std::sqrt(float(hd)), stream, par, dep, cmp ? &cmp_seg[size_t(cmp_layer)] : nullptr});
+        KvStep step{K0, rows, n, kc, vc, dpos, nh, kvh, hd, NVER, mq_split, int64_t(context_), Q, O, part,
+                    1.f / std::sqrt(float(hd)), stream, par, dep, cmp ? &cmp_seg[size_t(cmp_layer)] : nullptr};
+        if (part == v_part.as<float>() && segs.size() <= 1) step.part_floats = part_floats;  // concurrent segments share v_part
+        if (qsa.cur && (par || kvf->qsa_one_part())) step.qsa_sel = qsa.cur, step.qsa_from = qsa.from, step.qsa_mixed = qsa.mode == 2;
+        kvf->write_and_attend(step);
         if (!cfg.gated_attention) return;
         if (xh && basis_ == Basis::Tq4Rot128) tqllm_cuda::tq4_sigmoid_gate_rot_h(O, T, rows, n, nh, hd, xh, stream);
         else if (xh) tqllm_cuda::sigmoid_gate_rot_h(O, T, rows, n, nh, hd, xh, stream);  // + the wo input rotation
@@ -939,26 +1114,33 @@ public:
     // logits + per-column argmax (-> v_tok) of the n hidden vectors in X, normalised with `norm_w`.
     // Head on columns [col0, col0 + n) of v_x; writes v_tok (and the sampling top-16) at the same columns.
     void head_argmax(const float * norm_w, int n, int col0 = 0);
-    bool tp_head(int n);  // tensor parallel decode head, split by vocabulary rows (false: not the two-stage head)
-    uint8_t * tp_h4 = nullptr;    // rank 0's half of head4 (rows [V / 2, V)), its scales, the output norm
-    __half2 * tp_h4s = nullptr;
-    float * tp_onorm = nullptr;
-    void *tp_htop = nullptr, *tp_hscr = nullptr, *tp_hx = nullptr;  // rank 0's top 16 per column; mapped host copy
-    cudaEvent_t tp_hev = nullptr;
 
-    // Column col's sampling distribution (token_sampling.hpp top_dist); recent: the last output tokens before this column
-    TopDist dist(int col, const std::vector<uint32_t> & recent = {}) const {
-        return top_dist(h_slg.data() + size_t(col) * 16, h_sid.data() + size_t(col) * 16, samp, recent);
+    // the head pass ran as 4-bit first pass + int8 re-score (head_argmax's two-stage branch)
+    bool head_two_stage() const { return !lm_head.fmt && !full_logits && head4.p && has_head8(); }
+    // After a head pass with sampling columns [c0, c0 + n) at temperature t, before the stream sync: the screen statistics
+    // and the top-16 to the host.
+    void queue_sample(int c0, int n, float t) {
+        if (full_logits || n <= 0) return;  // the reference reads every logit after the sync
+        std::vector<float> temps(size_t(n), t);
+        hs.queue_stats(v_logits.as<float>(), s_id.as<uint32_t>(), s_lg.as<float>(), c0, n, temps.data(), stream);
+    }
+    // After the sync: the exact draws of the active slot's columns (token_sampling.hpp)
+    std::vector<uint32_t> sample_cols(const std::vector<HeadSampleCol> & cols) {
+        if (full_logits) return hs.sample_full(cols, samp, v_logits.as<float>(), stream);
+        const bool two = head_two_stage();
+        return hs.sample(cols, samp, v_logits.as<float>(), two ? w8() : nullptr, two ? s8() : nullptr, stream);
+    }
+    // the penalty window before the active slot's next token (empty without penalties)
+    std::vector<uint32_t> recent_out() const {
+        if (!samp.penalized()) return {};
+        const size_t n = gen.out.size(), r0 = n > size_t(kPresenceLastN) ? n - kPresenceLastN : 0;
+        return {gen.out.begin() + long(r0), gen.out.end()};
     }
 
     // token embeddings of n device-resident ids -> Y [n][hidden] (BF16)
     void embed_multi(const uint32_t * dtok, int n, bf16 * Y);
 
-    // part (layer split, multi-GPU fork): -1 the whole pass (eager, it hops between the GPUs itself); 0 the first
-    // GPU's share (embedding, layers below the split) and 1 the second's (from the split to the head), each captured
-    // on its own GPU, with split_hop() between them
-    void verify_body(int n, int max_seq, int part = -1);
-    void split_hop(int n);  // device 0's rows, norm partials and drafter features -> device 1 (called on device 1)
+    void verify_body(int n, int max_seq);
 
 
     // Copies the input of target layer l (if it is a DFlash feature layer) into feats [n][n_feat * H].
@@ -973,6 +1155,11 @@ public:
     const float * f32_of(const GgufFile & f, const std::string & name, uint64_t n);
 
     const bf16 * bf16_table(const GgufFile & f, const std::string & name, uint64_t n);
+
+    // DFlash2 selector table [cfg.vocab][rank]: the file's Q4_K blocks as they are (the lattice decodes the ~17 rows per
+    // position it reads; 71.5 MB instead of 254 MB of BF16 for the 248320 x 256 pair), else expanded to BF16.
+    bool q4k_rows(const GgufFile & f, const std::string & name, int rank);
+    tqllm_cuda::SelTable sel_table(const GgufFile & f, const std::string & name, int rank, bool q4k);
 
     // [rows][rank] table (GGUF ne = {rank, rows}) as BF16 [cfg.vocab][rank], rows past the file's vocabulary zero
     const bf16 * vocab_table(const GgufFile & f, const std::string & name, int rank);
@@ -1006,6 +1193,9 @@ public:
     // Verify rescoring reads 16 candidate rows per column, and the drafter uses head4 / its subset: the full int8 head
     // (1.27 GB for Qwen3.8) can live in pinned host memory the device reads over PCIe (~0.6 MB per 8-column round).
     void head8_host_alloc();
+    static constexpr int kHead8Chunk = 16384;  // rows per device staging chunk of the host int8 head (84 MB at 5,120 columns)
+    void head8_to_host();
+    void head8_rows_from_host(int8_t * w, __half * sc, int n);
     int L_conv_rows() const { return dfl.L.empty() ? 0 : dfl.L[0].conv_attn.rows; }
 
     // generic TQ3 matvec on n rows of a BF16 input (rotates into v_xh first)
@@ -1058,7 +1248,7 @@ public:
         ck(cudaMemcpyAsync(d_pos.p, pos.data(), pos.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
         auto body = [&] {
             auto *X = d_x.as<bf16>(), *R = d_r.as<bf16>(), *A = d_a.as<bf16>(), *Bb = d_b.as<bf16>();
-            auto *T = v_in.as<bf16>(), *O = v_o.as<bf16>(), *Q = v_q.as<bf16>(), *ACT = v_act.as<bf16>();
+            auto *T = dd_t.as<bf16>(), *O = dd_o.as<bf16>(), *Q = dd_q.as<bf16>(), *ACT = dd_act.as<bf16>();
             auto *DYN = d_dyn.as<bf16>(), *DYNF = d_dynf.as<bf16>();
             const int * dp = d_pos.as<int>();
             embed_multi(d_tok.as<uint32_t>(), DB, X);
@@ -1089,7 +1279,7 @@ public:
                     bf16 *kc = dkc_of(sl)[l].as<bf16>(), *vc = dvc_of(sl)[l].as<bf16>();
                     tqllm_cuda::cache_write_multi(Ki, Ki + kd, rows, B, kc, vc, dp + 2 * i, dfl.kvheads, dfl.hd, stream,
                                                   dfl.ring);
-                    tqllm_cuda::attention_gen128(Qi, kc, vc, Oi, dfl.dspine ? sp_part.as<float>() : v_part.as<float>(), dp + 2 * i, B, int(context_),
+                    tqllm_cuda::attention_gen128(Qi, kc, vc, Oi, dfl.dspine ? sp_part.as<float>() : dd_part.as<float>(), dp + 2 * i, B, int(context_),
                                                  dfl.heads, dfl.kvheads, 1.f / std::sqrt(float(dfl.hd)), dfl.dspine,
                                                  dfl.window, stream, dfl.ring);
                 }
@@ -1100,7 +1290,7 @@ public:
                 if (!dfl.dspine) mmx(L.conv_ffn, A, DYNF, DB);
                 conv(A, DYNF, L.ffn_conv_base, 0, X);
                 mmx(L.w_gu, X, T, DB);
-                tqllm_cuda::swiglu_multi(T, DB, dfl.ffn, ACT, stream);  // fork: the drafter's own width (cfg.ffn is per GPU under TP)
+                tqllm_cuda::swiglu_multi(T, DB, dfl.ffn, ACT, stream);
                 mmx(L.down, ACT, A, DB);
                 conv(A, DYNF, L.ffn_conv_base, 1, X);
                 tqllm_cuda::residual(X, Bb, DB * H, stream);
@@ -1115,8 +1305,7 @@ public:
                     const __half * xc = v_xh.as<__half>() + size_t(c0) * H;
                     float * yc = v_logits.as<float>() + size_t(c0) * head_rows;
                     if (dsub_rows) dsub_matvec(xc, yc, std::min(32, DB - c0));
-                    else tqllm_cuda::u4h_matvec(head4.as<uint8_t>(), head4s.as<__half2>(), xc, yc, head_rows, H,
-                                                std::min(32, DB - c0), stream);
+                    else head4_mv(xc, yc, head_rows, std::min(32, DB - c0));
                 }
             } else {  // LM head (or its draft-vocabulary rows) in a registered weight format (TQ4, W4A16, ...)
                 const Mat & hm = dsub_mat.p ? dsub_mat : lm_head;
@@ -1203,7 +1392,7 @@ public:
             return;
         }
         auto *X = d_x.as<bf16>(), *R = d_r.as<bf16>(), *A = d_a.as<bf16>(), *Bb = d_b.as<bf16>();
-        auto *T = v_in.as<bf16>(), *O = v_o.as<bf16>(), *Q = v_q.as<bf16>(), *ACT = v_act.as<bf16>();
+        auto *T = dd_t.as<bf16>(), *O = dd_o.as<bf16>(), *Q = dd_q.as<bf16>(), *ACT = dd_act.as<bf16>();
         auto *DYN = d_dyn.as<bf16>(), *DYNF = d_dynf.as<bf16>();
         embed_multi(d_tok.as<uint32_t>(), B, X);
         uint32_t bucket = 256;
@@ -1238,11 +1427,11 @@ public:
                     ck(cudaMemcpyAsync(dfl_rpos.p, &retr_vpos, sizeof(int), cudaMemcpyHostToDevice, stream));
                 }
                 const int rows = rr + dfl.recent + B;
-                tqllm_cuda::attention_gen128(Q, dfl_rk.as<bf16>(), dfl_rv.as<bf16>(), O, v_part.as<float>(), dfl_rpos.as<int>(), B,
+                tqllm_cuda::attention_gen128(Q, dfl_rk.as<bf16>(), dfl_rv.as<bf16>(), O, dd_part.as<float>(), dfl_rpos.as<int>(), B,
                                              (rows + 63) / 64 * 64, dfl.heads, dfl.kvheads, 1.f / std::sqrt(float(dfl.hd)),
                                              false, rows, stream, 0);
             } else {
-                tqllm_cuda::attention_gen128(Q, dfl_kc[l].as<bf16>(), dfl_vc[l].as<bf16>(), O, dfl.dspine ? sp_part.as<float>() : v_part.as<float>(),
+                tqllm_cuda::attention_gen128(Q, dfl_kc[l].as<bf16>(), dfl_vc[l].as<bf16>(), O, dfl.dspine ? sp_part.as<float>() : dd_part.as<float>(),
                                              d_pos.as<int>(), B, int(bucket), dfl.heads, dfl.kvheads,
                                              1.f / std::sqrt(float(dfl.hd)), dfl.dspine, dfl.window, stream, dfl.ring);
             }
@@ -1255,7 +1444,7 @@ public:
             if (dfl.dspine) ck(cudaMemcpyAsync(X, A, size_t(B) * H * 2, cudaMemcpyDeviceToDevice, stream));
             else tqllm_cuda::dflash_conv(A, DYNF, cr, L.ffn_conv_base, 0, X, B, H, dfl.group, stream);
             mmx(L.w_gu, X, T, B);
-            tqllm_cuda::swiglu_multi(T, B, dfl.ffn, ACT, stream);  // fork: the drafter's own width
+            tqllm_cuda::swiglu_multi(T, B, dfl.ffn, ACT, stream);
             mmx(L.down, ACT, A, B);
             if (dfl.dspine) ck(cudaMemcpyAsync(X, A, size_t(B) * H * 2, cudaMemcpyDeviceToDevice, stream));
             else tqllm_cuda::dflash_conv(A, DYNF, cr, L.ffn_conv_base, 1, X, B, H, dfl.group, stream);
@@ -1282,8 +1471,7 @@ public:
             head_rows = lm_head.rows;
             tqllm_cuda::bf16_to_h(TE, v_xh.as<__half>(), B * H, stream);
             if (head4.p)
-                tqllm_cuda::u4h_matvec(head4.as<uint8_t>(), head4s.as<__half2>(), v_xh.as<__half>(), v_logits.as<float>(),
-                                       head_rows, H, B, stream);
+                head4_mv(v_xh.as<__half>(), v_logits.as<float>(), head_rows, B);
             else if (lm_head.fmt)
                 head_mv(TE, B);
             else
@@ -1354,7 +1542,7 @@ public:
     void dflash_begin(const std::vector<uint32_t> & prompt, uint32_t count, int D);
 
     // Accepted draft count j for the active slot; res[j] becomes the token after them. Column col0 + i of the verify
-    // holds the target's prediction after draft token i - 1 (greedy: res[i]; sampling: h_sid / h_slg top-16).
+    // holds the target's prediction after draft token i - 1 (greedy: res[i]; sampling: its exact draw, sample_cols).
     int accept(const std::vector<uint32_t> & draft, uint32_t * res, int col0);
 
     // Batched decode step: each slot drafts, one verify runs every slot's columns (weights read once), then each
@@ -1388,9 +1576,10 @@ public:
         ck(cudaMemcpyAsync(v_pos.p, h_pos, 2 * segs.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
         upload_rpos(int(segs.size()), [&](int i) { return rdelta_of(rq[size_t(i)].slot); });
         for (const auto & g : segs) kv_track(g.pos, g.n);
-        uint64_t key = 0x9E3779B97F4A7C15ull ^ (uint64_t(sp) << 40);
+        uint64_t key = 0x9E3779B97F4A7C15ull ^ (uint64_t(sp) << 40) ^ (uint64_t(qsa.mode) << 44);
         for (const auto & g : segs) key = (key ^ uint64_t((g.slot * 64 + g.n) * 4 + cur_of(g.slot) % NSLOT)) * 1099511628211ull;
-        ck(cudaGraphLaunch(cached_graph(kGraphBatch, key, [&] { verify_body(col, int(context_)); }), stream));
+        if (qsa.mode && qsa.mass_left > 0) verify_body(col, int(context_));  // TQLLM_DEBUG=qsa_mass reads back per layer
+        else ck(cudaGraphLaunch(cached_verify_graph(kGraphBatch, key, [&] { verify_body(col, int(context_)); }), stream));
         const size_t ncol = static_cast<size_t>(col);
         std::vector<uint32_t> res(ncol, 0u), in(ncol, 0u);
         std::vector<int> tpar(ncol, 0);
@@ -1424,7 +1613,7 @@ public:
             bool hit_eos = false;
             for (int i = 1; i <= j && gen.out.size() < gen.count; ++i) {
                 gen.out.push_back(in[size_t(c0 + path[size_t(i)])]);
-                hit_eos |= in[size_t(c0 + path[size_t(i)])] == eos_;
+                hit_eos |= in[size_t(c0 + path[size_t(i)])] == stop_;
             }
             const uint32_t bonus = res[size_t(c0 + path.back())];
             if (gen.out.size() < gen.count) gen.out.push_back(bonus);
@@ -1434,9 +1623,14 @@ public:
                 std::vector<tqllm_cuda::PathGather> gd;
                 uint32_t lin_i = 0, attn_i = 0;
                 for (uint32_t l = 0; l < cfg.layers; ++l) {
+                    if (!lr_.owns(l)) {
+                        ++(cfg.full[l] ? attn_i : lin_i);
+                        continue;
+                    }
                     if (cfg.full[l]) {
                         gd.push_back({kc_of(g.slot)[attn_i].p, kv_row_bytes(true), 1});
                         gd.push_back({vc_of(g.slot)[attn_i].p, kv_row_bytes(false), 1});
+                        if (qsa.on) gd.push_back({qsa.layer[attn_i].tok->p, int64_t(tqllm_cuda::kQsa27Dim) * 2, 1});
                         ++attn_i;
                     } else {
                         const int64_t rb = int64_t(mix_rows(layer[l])) * 2;
@@ -1458,7 +1652,7 @@ public:
             dflash_inject(v_feat.as<bf16>() + size_t(c0) * nf * H, j + 1, gen.pos);
             gen.pending = bonus;
             gen.pos += uint32_t(j + 1);
-            if (hit_eos || gen.out.size() >= gen.count || gen.pending == eos_) gen.done = true;
+            if (hit_eos || gen.out.size() >= gen.count || gen.pending == stop_) gen.done = true;
         }
         for (int i = 0; i < ns; ++i) {
             select_slot(slots[i]);
@@ -1496,14 +1690,19 @@ public:
     // x = eh_proj([enorm(embed(t)) ; hnorm(h)]), one full-attention decoder layer with its own KV cache, then the
     // shared LM head on shared_head_norm(x). Returns the greedy token after the last pair (the next draft) and keeps
     // the last pre-norm output as the hidden for chaining. `hidden`: device [n][H] (nullptr = chain from last MTP).
-    uint32_t mtp_run(const uint32_t * tokens, const bf16 * hidden, int n, uint32_t pos, bool sample = true,
-                     const int * staged_pos = nullptr);
+    uint32_t mtp_run(const uint32_t * tokens, const bf16 * hidden, int n, uint32_t pos, bool sample = true);
 
     int slots() const override { return nslots; }
     bool incremental() const override { return fmt_target; }
     bool has_drafter() const override { return dfl.present; }
     bool native_mtp() const override { return opt.native_mtp && mtp.present && !dfl.present; }  // MTP only (no -md)
     void select_slot(int s) override;
+    // the slot's kept state (the prompt park's parts) as a conversation state blob, and back into a slot (qwen35_forward.cpp)
+    std::unique_ptr<StateBlob> export_state(int slot) override;
+    std::string import_state(int slot, const StateBlob & blob) override;
+    std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) override;
+    std::string adopt_state(StateBlob blob) override;
+    void release_state(uint64_t conv) override;
     // Without the DFlash drafter every step verifies one token per slot (verify-path numerics, batched over slots).
     void set_prompt_images(const std::vector<PromptImage> & ims) override;
     bool mtp_advance();
@@ -1564,7 +1763,7 @@ public:
         uint64_t steps = 0, drafted = 0, accepted = 0;
         uint32_t pos = P, pending = next;
         std::vector<uint32_t> in, res(NVER);
-        while (out.size() < count && pending != eos_) {
+        while (out.size() < count && pending != stop_) {
             while (int(draft.size()) < D) draft.push_back(mtp_run(&draft.back(), nullptr, 1, pos + uint32_t(draft.size())));
             in.assign(1, pending);
             in.insert(in.end(), draft.begin(), draft.end());
@@ -1582,7 +1781,7 @@ public:
             mt.push_back(res[j]);
             pending = res[j];
             pos += uint32_t(j + 1);
-            if (std::find(out.end() - (j + 1 < int(out.size()) ? j + 1 : int(out.size())), out.end(), eos_) != out.end())
+            if (std::find(out.end() - (j + 1 < int(out.size()) ? j + 1 : int(out.size())), out.end(), stop_) != out.end())
                 break;
             draft.assign(1, mtp_run(mt.data(), verify_hidden(), int(mt.size()), pos));
         }
@@ -1604,18 +1803,20 @@ public:
     const bf16 * step_hidden() const { return x.as<bf16>(); }
 
 private:
-    // verify() stored only the state after all n tokens (slot cur + 1). Accepting fewer replays the recurrent
-    // layers over the accepted prefix from slot cur, using the inputs kept in v_stash.
+    // verify() stored only the conv state after all n tokens (slot cur + 1) and, for gdn_whole blocks, the recurrent
+    // state. Otherwise commit replays the recurrent layers over the accepted prefix (conv from slot cur, recurrent
+    // state in place), using the inputs kept in v_stash.
     void set_pending(int k) {
         pend_k = k;
         ck(cudaMemcpyAsync(d_pend.p, &pend_k, sizeof(int), cudaMemcpyHostToDevice, stream));  // pageable: staged now
     }
-    // Deferred commit -> real state: replay the pending path (as commit(k < n) does) from slot cur into cur + 1.
+    // Deferred commit -> real state: replay the pending path (as commit(k < n) does): conv slot cur into cur + 1,
+    // recurrent state in place.
     void flush_pending();
 
     void commit(int k) override {
         if (k < 1 || k > last_n) throw std::runtime_error("commit: accepted count out of range");
-        if (k < last_n) {
+        if (k < last_n || !gdn_whole(last_n)) {
             // TQLLM_DEBUG=commit_overlap (opt-in until test-native-mtp covers --np > 1): replay on a side stream so it overlaps the MTP repair pass that follows (that pass
             // reads neither the recurrent states nor the replay's scratch); the next verify waits for it (join_commit)
             static const bool overlap = tqllm::debug_on("commit_overlap");

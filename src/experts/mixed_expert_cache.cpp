@@ -1,8 +1,13 @@
 #include "tq3_expert_cache.hpp"
+#include "cuda_compat.hpp"
 #include "expert_bank_plan.hpp"
 #include "moe_kernels.cuh"
 #include "debug.hpp"
 #include "device_free_cuda.hpp"
+#include "tqueue.hpp"
+#include "expert_prediction.hpp"
+#include "host_expert_tier.hpp"
+#include <deque>
 #include <cstdio>
 #include <algorithm>
 #include <limits>
@@ -22,9 +27,24 @@ static inline bool tqfn_default_on(const char * n) { const char * v = std::geten
 
 namespace tqllm {
 namespace {
-void checked(cudaError_t s, int line = __builtin_LINE()) { if (s != cudaSuccess) throw std::runtime_error(std::string(cudaGetErrorString(s)) + " (mixed_expert_cache.cpp:" + std::to_string(line) + ")"); }
+std::vector<const TQTrace *> & link_traces() { static std::vector<const TQTrace *> v; return v; }
+void checked(cudaError_t s, int line = __builtin_LINE()) {
+    if (s == cudaSuccess) return;
+    if (s != cudaErrorMemoryAllocation) dump_expert_links(cudaGetErrorString(s));  // refusals for memory are routine
+    throw std::runtime_error(std::string(cudaGetErrorString(s)) + " (mixed_expert_cache.cpp:" + std::to_string(line) + ")");
 }
-constexpr int kPfBatch = 16;  // experts per staged prefetch batch (the staging buffer is reused in copy-stream order)
+}
+void dump_expert_links(const char * why) {
+    static bool dumped = false;
+    if (dumped) return;
+    dumped = true;
+    for (const TQTrace * t : link_traces()) if (t->noted()) t->dump(stderr, why);
+}
+// guess copies on the link at once: a demand batch waits behind at most this many (expert_prediction.hpp holds the
+// measurement); experts per staged prefetch batch: the staging buffer is reused in copy-stream order
+constexpr int kLinkDepth = kGuessLinkDepth;
+constexpr int kPfBatch = kGuessParkSpaces;
+constexpr float kHeatDecay = 0.9f;
 static bool host_coherent() {  // GB10-class: the GPU reads pageable host memory through the host page tables (C2C)
     static const bool v = [] { int dev = 0, on = 0; cudaGetDevice(&dev);
         return cudaDeviceGetAttribute(&on, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) == cudaSuccess && on; }();
@@ -52,12 +72,20 @@ struct MixedExpertCache::State {
     };
     int layers, experts, hidden, ff, capacity, active = -1;
     std::vector<int> layer_cap;  // per-layer slots (TQFN_LAYER_SLOTS); empty: capacity for every layer
+    std::vector<int> saved_temp_cap;  // restore the decode budget when a prefill-only bank is released
     int cap_of(int layer) const { return layer_cap.empty() ? capacity : layer_cap[size_t(layer)]; }
     // Two slot tiers (set_layer_tiers): a layer's bank is built at its target when the free memory holds it, else at the
     // largest count that fits but never below its floor, instead of evicting other layers' whole banks (a long prompt's
     // attention state left two layers without room: each step their bank evicted another layer's, 67 -> 4.9 tok/s).
     std::vector<int> layer_target, layer_floor; size_t tier_keep = size_t(256) << 20;
+    std::vector<int> layer_plan;  // the targets set_layer_tiers set (shrink_to_free lowers layer_target for one request's state)
     std::vector<char> planned;  // plan_slots sized the layer's next bank: prepare builds it at that size (no second decision)
+    void restore_temp_cap(int layer) {
+        if (layer < 0 || size_t(layer) >= saved_temp_cap.size() || !saved_temp_cap[size_t(layer)]) return;
+        layer_cap[size_t(layer)] = saved_temp_cap[size_t(layer)];
+        saved_temp_cap[size_t(layer)] = 0;
+        if (!planned.empty()) planned[size_t(layer)] = 0;
+    }
     size_t slot_bytes(int layer) const {
         const auto it = saved_piece.find(layer); if (it == saved_piece.end()) return 0;
         size_t b = 0; for (size_t x : it->second) b += x; return b;
@@ -86,6 +114,13 @@ struct MixedExpertCache::State {
     std::map<int, std::unique_ptr<Bank>> banks;
     std::vector<uint64_t> frequency;
     uint64_t clock = 0;
+    // PCIe victim score: per-layer use count decayed by kHeatDecay per call of that layer (distinct experts per call)
+    std::vector<float> heat; std::vector<uint32_t> heat_at, layer_uses;
+    float heat_of(int layer, int id) const {
+        const size_t k = size_t(layer) * experts + id; const uint32_t dt = layer_uses[size_t(layer)] - heat_at[k];
+        return dt >= 256 ? 0.f : heat[k] * heat_pow[dt];
+    }
+    std::array<float, 256> heat_pow{};
     std::vector<uint32_t> evicted_at, layer_calls;  // refetch accounting: the layer's call count at an expert's eviction (0: never)
     void note_evict(int layer, Bank & b, int slot) {
         const int old = b.ids[size_t(slot)]; if (old < 0) return;
@@ -108,12 +143,71 @@ struct MixedExpertCache::State {
     cudaStream_t miss_stream = nullptr; cudaEvent_t miss_done = nullptr; bool miss_pending = false;
     // TQueue: the cache owns its demand-miss stream (high priority; a caller's stream only switches split mode on, so the
     // trunk and MTP caches no longer share one request's stream) and the event that orders a prefetch after the compute stream
-    cudaStream_t own_miss = nullptr; cudaEvent_t order_ev = nullptr;
+    cudaStream_t own_miss = nullptr; cudaEvent_t order_ev = nullptr; cudaStream_t bound = nullptr;  // the caller's stream bound last
     std::vector<uint8_t> missed;
     std::vector<uint32_t> mark; std::vector<int> where; uint32_t gen = 0;  // prepare(): flat per-expert bookkeeping
     char * pf_staging = nullptr; size_t pf_bytes = 0;            // prefetch: one DMA per expert, then one scatter launch
     int pf_strict_from = 1 << 30;  // set_prefetch_strict: caller index from which prefetches are admitted strictly
     Prepacked prepacked; bool registered = false; uint64_t prefetch_count = 0, prefetch_used = 0;
+    std::map<int, std::deque<int>> refill_queue;  // queue_refill / drip_refill
+    cudaStream_t drip = nullptr; cudaEvent_t drip_done = nullptr; bool drip_flying = false;
+    // paths that rebuild or rewrite banks without prepare()'s wait on a bank's ready event wait for the drip first
+    void drip_quiesce() { if (drip_flying) { checked(cudaStreamSynchronize(drip)); drip_flying = false; } }
+    // experts read from the GGUF on demand: the host RAM tier is the prepacked source (host_expert_tier.hpp). Its blocks
+    // are reused once the miss stream has passed the epoch that last read them (tier_ev), or after a device sync (fence).
+    HostExpertTier * tier = nullptr; cudaEvent_t tier_ev = nullptr; uint64_t tier_ev_mark = 0; bool tier_ev_pending = false;
+    std::function<void()> tier_fence = [] { checked(cudaDeviceSynchronize()); };
+    // every cache call opens an epoch; one event at a time tracks how far the copy stream got
+    void tier_epoch() {
+        if (!tier) return;
+        if (tier_ev_pending) {
+            const cudaError_t q = cudaEventQuery(tier_ev);
+            if (q != cudaErrorNotReady) { checked(q); tier->complete(tier_ev_mark + 1); tier_ev_pending = false; }
+        }
+        const uint64_t closed = tier->mark();
+        if (tier_ev_pending) return;
+        if (!tier_ev) checked(cudaEventCreateWithFlags(&tier_ev, cudaEventDisableTiming));
+        tier_ev_mark = closed;
+        checked(cudaEventRecord(tier_ev, miss_stream ? miss_stream : stream)); tier_ev_pending = true;
+    }
+    // TQueue consumer (PCIe GPUs, split mode): every host-to-device expert copy goes on own_miss. Guesses queue, at most
+    // kLinkDepth fly, and they land in park spaces (pf_staging, kPfBatch spaces of space_bytes), never in a cache slot;
+    // prepare() issues its demand batch behind the flying guesses only and picks parked experts up device-to-device.
+    TQueue queue{kLinkDepth}; std::unique_ptr<TPark> park; size_t space_bytes = 0; TQTrace trace;
+    struct Flight { TQKey key; cudaEvent_t done; };
+    std::deque<Flight> flights; std::vector<cudaEvent_t> spare_events;
+    void reap() {
+        while (!flights.empty()) {
+            const cudaError_t q = cudaEventQuery(flights.front().done);
+            if (q == cudaErrorNotReady) break;
+            checked(q);
+            trace.note(TQTrace::Done, flights.front().key, -1, nullptr, nullptr, 0);
+            queue.complete(); spare_events.push_back(flights.front().done); flights.pop_front();
+        }
+    }
+    // starts queued guesses while the link has room
+    void pump() {
+        if (!park || !own_miss) return;
+        reap();
+        while (const auto st = queue.start()) {
+            const auto it = banks.find(st->key.layer);
+            const size_t total = it == banks.end() ? 0 : expert_bytes(*it->second);
+            const char * src = total && total <= space_bytes ? prepacked(st->key.layer, st->key.expert) : nullptr;
+            const int space = src ? park->park(st->key, st->priority) : -1;
+            if (space < 0) { queue.abandon(st->key); ++counters.pf_refused; trace.note(TQTrace::Refused, st->key, -1, nullptr, src, total); continue; }
+            char * dst = pf_staging + size_t(space) * space_bytes;
+            cudaEvent_t done = nullptr;
+            try {
+                if (spare_events.empty()) checked(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+                else { done = spare_events.back(); spare_events.pop_back(); }
+                checked(cudaMemcpyAsync(dst, src, total, cudaMemcpyHostToDevice, own_miss));
+                checked(cudaEventRecord(done, own_miss));
+            } catch (...) { queue.abandon(st->key); (void) park->pickup(st->key); if (done) spare_events.push_back(done); throw; }
+            flights.push_back({st->key, done});
+            trace.note(TQTrace::Started, st->key, space, dst, src, total);
+            counters.pf_copy_bytes += total; counters.transfer_bytes += total; ++prefetch_count;
+        }
+    }
     // each layer's matrix descriptors (pointers cleared) and row-layout pieces, kept from its first bank: a layer whose bank
     // was evicted still has a layout (bank_layout / bank_mat), so prefill can run its experts from staging
     std::map<int, std::array<Mat, 3>> saved_mat; std::map<int, std::array<size_t, 6>> saved_piece;
@@ -121,8 +215,14 @@ struct MixedExpertCache::State {
     ~State() {
         cudaDeviceSynchronize();
         if (miss_done) cudaEventDestroy(miss_done);
+        if (tier_ev) cudaEventDestroy(tier_ev);
         if (order_ev) cudaEventDestroy(order_ev);
+        for (const auto & f : flights) cudaEventDestroy(f.done);
+        for (cudaEvent_t e : spare_events) cudaEventDestroy(e);
+        auto & traces = link_traces(); traces.erase(std::remove(traces.begin(), traces.end(), &trace), traces.end());
         if (own_miss) cudaStreamDestroy(own_miss);
+        if (drip_done) cudaEventDestroy(drip_done);
+        if (drip) cudaStreamDestroy(drip);
         banks.clear();
         if (staging_ready) cudaEventDestroy(staging_ready);
         if (staging_alt_ready) cudaEventDestroy(staging_alt_ready);
@@ -137,7 +237,10 @@ struct MixedExpertCache::State {
             int64_t(c) * std::max(h, f) > std::numeric_limits<int>::max() ||
             uint64_t(l) * e > std::numeric_limits<size_t>::max() / sizeof(uint64_t))
             throw std::invalid_argument("mixed cache: invalid dimensions or source");
-        frequency.resize(size_t(l) * e); mark.assign(size_t(e), 0u); where.assign(size_t(e), -1);
+        frequency.resize(size_t(l) * e); heat.assign(size_t(l) * e, 0.f); heat_at.assign(size_t(l) * e, 0u); layer_uses.assign(size_t(l), 0u);
+        heat_pow[0] = 1.f; for (size_t k = 1; k < heat_pow.size(); ++k) heat_pow[k] = heat_pow[k - 1] * kHeatDecay;
+        mark.assign(size_t(e), 0u); where.assign(size_t(e), -1);
+        link_traces().push_back(&trace);
     }
     // Grows the prefetch staging; false (the old buffer still valid) when the device has no room: prefetches are only
     // speculative, so the caller skips them. Banks size it when created, before a prefill borrow and refill can take the room.
@@ -147,7 +250,13 @@ struct MixedExpertCache::State {
         if (cudaMalloc(reinterpret_cast<void **>(&p), need) != cudaSuccess) { cudaGetLastError(); return false; }
         checked(cudaDeviceSynchronize());  // a copy may still read the old buffer
         if (pf_staging) cudaFree(pf_staging);
-        pf_staging = p; pf_bytes = need; return true;
+        pf_staging = p; pf_bytes = need;
+        if (!host_coherent()) {  // the park moved: its tickets are gone, the flying copies ended with the sync above
+            for (const auto & f : flights) { queue.complete(); spare_events.push_back(f.done); }
+            flights.clear(); park = std::make_unique<TPark>(kPfBatch); space_bytes = need / kPfBatch;
+            trace.note(TQTrace::Reset, {}, -1, p, nullptr, need);
+        }
+        return true;
     }
     static size_t expert_bytes(const Bank & b) { size_t t = 0; for (int p = 0; p < 3; ++p) t += b.stride[p] + b.aux_stride[p]; return t; }
     void wait_misses_impl() { if (miss_pending) { checked(cudaStreamWaitEvent(stream, miss_done, 0)); miss_pending = false; } }
@@ -208,6 +317,52 @@ struct MixedExpertCache::State {
             (bank && p.type != bank->types[projection]))
             throw std::invalid_argument("mixed cache: source shape, type or byte count differs");
     }
+    // The layer's bank rebuilt at cap_of(layer) slots, the experts `keep` (resident in it; ascending id into slots 0.., the
+    // order a prepare on an empty bank gives) copied on the device: no host read or PCIe upload. False, bank unchanged,
+    // when the device (beyond keep_free) or the budget cannot hold the old and the new bank at once (callers then release
+    // and refill).
+    bool rebuild_in_place(int layer, std::vector<int> keep, size_t keep_free) {
+        const auto it = banks.find(layer);
+        if (it == banks.end() || !saved_cap.count(layer)) return false;
+        Bank & old = *it->second; const int cap = cap_of(layer);
+        std::sort(keep.begin(), keep.end()); keep.erase(std::unique(keep.begin(), keep.end()), keep.end());
+        if (int(keep.size()) > cap) keep.resize(size_t(cap));
+        std::vector<int> from; from.reserve(keep.size());
+        for (int id : keep) { int j = 0; while (j < old.cap && old.ids[size_t(j)] != id) ++j; if (j == old.cap) return false; from.push_back(j); }
+        const size_t need = slot_bytes(layer) * size_t(cap) + 6 * (size_t(64) << 10);
+        wait_misses_impl(); checked(cudaDeviceSynchronize());  // no kernel or copy may still use the old bank
+        size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
+        if (live + need > budget || fr < need + keep_free) return false;
+        auto bank = create(layer, std::array<ExpertPayload, 3>{});
+        const size_t held = size_t(std::count_if(old.ids.begin(), old.ids.end(), [](int id) { return id >= 0; }));
+        if (cap >= old.cap && keep.size() == held) {
+            // a bank that grows and keeps every expert it held: its slots copied as they are (six copies, not six per
+            // expert: a regrow after a 128K prompt spent ~10 ms per bank on per-expert copies); the new slots start empty
+            for (int p = 0; p < 3; ++p) {
+                checked(cudaMemcpyAsync(const_cast<void *>(bank->matrices[p].p), old.matrices[p].p, size_t(old.cap) * old.stride[p], cudaMemcpyDeviceToDevice, stream));
+                if (old.aux_stride[p])
+                    checked(cudaMemcpyAsync(const_cast<void *>(bank->matrices[p].aux), old.matrices[p].aux, size_t(old.cap) * old.aux_stride[p], cudaMemcpyDeviceToDevice, stream));
+            }
+            std::copy(old.ids.begin(), old.ids.end(), bank->ids.begin()); std::copy(old.ages.begin(), old.ages.end(), bank->ages.begin());
+            keep.clear();
+        }
+        for (size_t k = 0; k < keep.size(); ++k) {
+            const size_t j = size_t(from[k]);
+            for (int p = 0; p < 3; ++p) {
+                checked(cudaMemcpyAsync(static_cast<char *>(const_cast<void *>(bank->matrices[p].p)) + k * bank->stride[p],
+                                        static_cast<const char *>(old.matrices[p].p) + j * old.stride[p], old.stride[p], cudaMemcpyDeviceToDevice, stream));
+                if (old.aux_stride[p])
+                    checked(cudaMemcpyAsync(static_cast<char *>(const_cast<void *>(bank->matrices[p].aux)) + k * bank->aux_stride[p],
+                                            static_cast<const char *>(old.matrices[p].aux) + j * old.aux_stride[p], old.aux_stride[p], cudaMemcpyDeviceToDevice, stream));
+            }
+            bank->ids[k] = keep[k]; bank->ages[k] = old.ages[j];
+        }
+        checked(cudaStreamSynchronize(stream));
+        bank->touched = old.touched;
+        ++counters.bank_drops; ++counters.bank_builds;
+        it->second = std::move(bank);  // the old bank's memory is freed here
+        return true;
+    }
     std::unique_ptr<Bank> create(int layer, const std::array<ExpertPayload, 3> & sample) {
         auto bank = std::make_unique<Bank>(*this, cap_of(layer)); const int capacity = bank->cap;
         // a layer whose bank existed before: its per-slot layout is known, so the bank is just device memory at any slot
@@ -216,12 +371,18 @@ struct MixedExpertCache::State {
         if (const auto c = saved_cap.find(layer); c != saved_cap.end() && c->second > 0) {
             const int saved = c->second;
             const auto & sm = saved_mat.at(layer); const auto & sp = saved_piece.at(layer); const auto & st = saved_type.at(layer);
+            // one allocation carved into the six pieces, each followed by the same 64 KB tail upload() leaves: every
+            // cudaMalloc / cudaFree costs ~1 ms (implicit sync), six per bank made a 32K refill's bank rebuilds ~0.2 s
+            const auto span = [](size_t b) { return (b + (size_t(64) << 10) + 4095) / 4096 * 4096; };
+            size_t total = 0;
+            for (int p = 0; p < 3; ++p) total += span(sp[size_t(2 * p)] * size_t(capacity)) + (sp[size_t(2 * p + 1)] ? span(sp[size_t(2 * p + 1)] * size_t(capacity)) : 0);
+            char * base = static_cast<char *>(const_cast<void *>(upload(nullptr, total, bank->memory, layer)));
             for (int p = 0; p < 3; ++p) {
                 bank->types[p] = st[size_t(p)]; bank->raw_stride[p] = sample[p].bytes.size;
                 bank->stride[p] = sp[size_t(2 * p)]; bank->aux_stride[p] = sp[size_t(2 * p + 1)];
                 Mat m = sm[size_t(p)]; m.rows = m.rows / saved * capacity;
-                m.p = upload(nullptr, bank->stride[p] * size_t(capacity), bank->memory, layer);
-                m.aux = bank->aux_stride[p] ? upload(nullptr, bank->aux_stride[p] * size_t(capacity), bank->memory, layer) : nullptr;
+                m.p = base; base += span(bank->stride[p] * size_t(capacity));
+                m.aux = nullptr; if (bank->aux_stride[p]) { m.aux = base; base += span(bank->aux_stride[p] * size_t(capacity)); }
                 bank->matrices[p] = m;
             }
             return bank;
@@ -259,6 +420,9 @@ MixedExpertCache::~MixedExpertCache() = default;
 // one while it was prefetched in the last 50 clock ticks; the lowest value is evicted, for demand misses and prefetches
 // alike. Placement only: the model's output does not change.
 constexpr double kValueDecay = 0.05;
+// PCIe cards (the 3090): the lowest decayed use count instead, ties to the least recently used. The lifetime count above
+// kept experts hot in earlier requests resident (replay of json / chat2 / 32K decode routing, each after other rows:
+// 13-48 % more bank misses than LRU at 169 slots; decayed 0.9 per layer call: 7-30 % fewer than the lifetime rule).
 template <class B> static double slot_value(const B & bank, int j, uint64_t freq, uint64_t clock) {
     return double(freq) / (1.0 + kValueDecay * double(clock - bank.ages[j])) + (clock - bank.pf_age[j] < 50 && bank.pf_age[j] ? 1.0 : 0.0);
 }
@@ -266,6 +430,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     auto & s = *state_;
     if (layer < 0 || layer >= s.layers || ids.empty()) throw std::invalid_argument("mixed cache: invalid layer or empty assignments");
     if (!s.layer_calls.empty()) ++s.layer_calls[size_t(layer)];
+    ++s.layer_uses[size_t(layer)];
     // flat bookkeeping (no set / map per call): generation stamp = membership, where[] = slot of a needed expert
     if (++s.gen == 0) { std::fill(s.mark.begin(), s.mark.end(), 0u); s.gen = 1; }
     std::vector<int> needed; needed.reserve(ids.size());
@@ -302,6 +467,11 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     std::vector<std::pair<int, std::array<ExpertPayload, 3>>> incoming;
     std::vector<int> missing;
     for(int id:needed)if(s.where[id]<0)missing.push_back(id);
+    struct UnpinTier { HostExpertTier * t; ~UnpinTier() { if (t) t->unpin_all(); } } unpin_tier{s.tier};
+    if (s.tier) {  // every miss in the host tier (the ones it lacks read from the drive now), pinned until this call is done
+        s.tier_epoch();
+        if (!missing.empty()) s.tier->ensure(layer, missing, s.tier_fence);
+    }
     const bool stream_payloads = s.async_batch_source && bank && !missing.empty();
     std::vector<std::shared_future<std::array<ExpertPayload,3>>> pending;
     if (stream_payloads) {
@@ -366,6 +536,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     size_t offset = 0;
     size_t read_at = 0;
     std::vector<void *> batch_dst; std::vector<const void *> batch_src; std::vector<size_t> batch_bytes;
+    std::vector<void *> back_dst; std::vector<const void *> back_src; std::vector<size_t> back_bytes;  // evicted experts back to the host tier
     // (id, target) of every miss queued into the batch below: bank->ids / s.where are committed immediately, as for every
     // other miss path (victim selection within this call relies on bank->ids[target] reading as occupied right away, and
     // MixedExpertCache::resident() scans bank->ids directly - deferring the commit until the copy succeeds let two misses
@@ -376,20 +547,15 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     // same call that throws must take their residency back, or they read as hits on bytes never copied (GB10 takes the
     // zero-copy path, the 3090 the batched one)
     std::vector<std::pair<int, int>> batch_commit;
+    std::vector<tqllm_cuda::ScatterItem> picked;  // parked experts: device-to-device into their slots, on the link stream
     auto flush_batch = [&] {
+        if (!back_dst.empty()) {  // device to host first: the copies below overwrite those slots (same stream)
+            checked(tqllm_cuda::memcpy_batch_async(back_dst.data(), back_src.data(), back_bytes.data(), back_dst.size(), up, true));
+            back_dst.clear(); back_src.clear(); back_bytes.clear();
+        }
         if (batch_dst.empty()) return;
-        cudaMemcpyAttributes attr = {}; attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream; attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
-        size_t first = 0;
-#if CUDART_VERSION >= 13000
-        checked(cudaMemcpyBatchAsync(batch_dst.data(), batch_src.data(), batch_bytes.data(), batch_dst.size(), &attr, &first, 1, up));
-#elif CUDART_VERSION >= 12080
-        // 12.8 / 12.9: 9 arguments, non-const void ** src/dst and an extra size_t * failIdx before the stream
-        std::vector<void *> src_mut(batch_src.size()); size_t fail_idx = 0;
-        for (size_t i = 0; i < batch_src.size(); ++i) src_mut[i] = const_cast<void *>(batch_src[i]);
-        checked(cudaMemcpyBatchAsync(batch_dst.data(), src_mut.data(), batch_bytes.data(), batch_dst.size(), &attr, &first, 1, &fail_idx, up));
-#else
-        for (size_t i = 0; i < batch_dst.size(); ++i) checked(cudaMemcpyAsync(batch_dst[i], batch_src[i], batch_bytes[i], cudaMemcpyHostToDevice, up));
-#endif
+        if (s.park) { s.reap(); s.counters.demand_behind_max = std::max<uint64_t>(s.counters.demand_behind_max, s.flights.size()); }
+        checked(tqllm_cuda::memcpy_batch_async(batch_dst.data(), batch_src.data(), batch_bytes.data(), batch_dst.size(), up, true));
         batch_dst.clear(); batch_src.clear(); batch_bytes.clear();
     };
     // Misses that need the loader (a format conversion) are converted on worker threads first, each into its own slice of
@@ -446,25 +612,73 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
         }
         int target = -1;
         double vt = 0;  // value of the current target (computed when it changes, not on every slot)
+        const bool by_heat = !host_coherent();
         for (int j = 0; j < bank->cap; ++j) {
             const int old = bank->ids[j]; if (is_needed(old)) continue;
             if (old < 0) { target = j; break; }
+            if (by_heat) {
+                const double vj = s.heat_of(layer, old);
+                if (target < 0 || vj < vt || (vj == vt && bank->ages[j] < bank->ages[target])) { target = j; vt = vj; }
+                continue;
+            }
             const double vj = slot_value(*bank, j, s.frequency[size_t(layer) * s.experts + old], s.clock);
             if (target < 0 || vj < vt || (vj == vt && s.clock - bank->ages[j] < s.clock - bank->ages[target])) { target = j; vt = vj; }
         }
         if (target < 0) throw std::logic_error("mixed cache: no unpinned slot");
         bank->inflight[target] = 0;
         if (bank->ids[target] >= 0) ++s.counters.evictions;
-        s.note_evict(layer, *bank, target); s.note_fetch(layer, id, State::expert_bytes(*bank));
+        // a parked expert is in VRAM already: a hit with a device-to-device move, not a fetch
+        const int pick_space = s.park && split && s.registered && !host_coherent() && State::expert_bytes(*bank) <= s.space_bytes
+                             ? s.park->pickup({layer, id}) : -1;
+        if (s.tier && split && bank->ids[target] >= 0 && !host_coherent())
+            if (char * home = s.tier->demote(layer, bank->ids[target], s.tier_fence)) {
+                size_t off = 0;
+                for (int p = 0; p < 3; ++p) {
+                    const auto & d = bank->matrices[p];
+                    back_dst.push_back(home + off); back_src.push_back(static_cast<const char *>(d.p) + size_t(target) * bank->stride[p]);
+                    back_bytes.push_back(bank->stride[p]); off += bank->stride[p];
+                    if (bank->aux_stride[p]) {
+                        back_dst.push_back(home + off); back_src.push_back(static_cast<const char *>(d.aux) + size_t(target) * bank->aux_stride[p]);
+                        back_bytes.push_back(bank->aux_stride[p]); off += bank->aux_stride[p];
+                    }
+                }
+                dma_issued = true;
+            }
+        s.note_evict(layer, *bank, target);
+        if (pick_space < 0) s.note_fetch(layer, id, State::expert_bytes(*bank));
         bank->ids[target] = -1; bank->speculative[target] = 0;
         const char * packed_src = s.prepacked ? s.prepacked(layer, id) : nullptr;  // null: not in the packed file
-        if (packed_src && s.registered && split && !host_coherent()) {
+        // a host tier lends its blocks to the copy path only (the loader would upload an untiled layout into tiled banks)
+        if (s.tier && !packed_src && pick_space < 0) throw std::runtime_error("mixed cache: no host tier block for a miss (tier too small)");
+        if ((packed_src || pick_space >= 0) && s.registered && split && !host_coherent()) {
             // F25: on a PCIe GPU split-mode misses go by the copy engine straight into the slot on the miss stream: zero-copy kernels
             // beside the compute stream faulted / hung the 3090's front end in long decodes, and in compute-stream order they cost ~10 %
             // decode. GB10 (C2C, coherent host memory) never faulted and reads host memory faster by kernel: it keeps zero-copy.
             // queued here, submitted as one cudaMemcpyBatchAsync after the loop (same stream position: nothing else is
             // enqueued on `up` in between); perf test 10-29 on the 3090: 1.6 -> 0.45 us of host per copy, 24.0 -> 26.1 GB/s
             size_t off = 0;
+            const TQKey key{layer, id};
+            const bool flying = s.queue.in_flight(key);
+            const int space = pick_space;
+            if (space >= 0) {  // a guess brought it: no second copy over the link (its copy is ahead on this stream)
+                if (flying) (void) s.queue.demand(key);
+                const char * from = s.pf_staging + size_t(space) * s.space_bytes;
+                for (int p = 0; p < 3; ++p) {
+                    const auto & d = bank->matrices[p];
+                    picked.push_back({from + off, static_cast<char *>(const_cast<void *>(d.p)) + size_t(target) * bank->stride[p], bank->stride[p]});
+                    off += bank->stride[p];
+                    if (bank->aux_stride[p]) {
+                        picked.push_back({from + off, static_cast<char *>(const_cast<void *>(d.aux)) + size_t(target) * bank->aux_stride[p], bank->aux_stride[p]});
+                        off += bank->aux_stride[p];
+                    }
+                }
+                ++s.counters.pickups; ++s.prefetch_used;
+                if (s.tier) s.tier->release(layer, id);
+                s.trace.note(TQTrace::Pickup, key, space, picked[picked.size() - 1].dst, from, off);
+                batch_commit.push_back({id, target});
+            } else {
+            (void) s.queue.demand(key);
+            s.trace.note(TQTrace::Demand, key, -1, static_cast<char *>(const_cast<void *>(bank->matrices[0].p)) + size_t(target) * bank->stride[0], packed_src, State::expert_bytes(*bank));
             for (int p = 0; p < 3; ++p) {
                 const auto & d = bank->matrices[p];
                 batch_dst.push_back(static_cast<char *>(const_cast<void *>(d.p)) + size_t(target) * bank->stride[p]);
@@ -478,6 +692,8 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
             }
             s.counters.transfer_bytes += off; s.counters.miss_copy_bytes += off; dma_issued = true;
             batch_commit.push_back({id, target});
+            if (s.tier) s.tier->release(layer, id);  // exclusive: the bank holds it now (the block frees after this copy)
+            }
         } else if (packed_src && s.registered) {
             // Kernel reads straight from pinned host memory: demand misses skip the H2D DMA queue behind prefetches.
             size_t off = 0;
@@ -553,7 +769,7 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
             }
         }
         bank->ids[target] = id; bank->ages[target] = ++s.clock; bank->pf_age[target] = 0; s.where[id] = target;
-        ++s.counters.misses;
+        if (pick_space >= 0) ++s.counters.hits; else ++s.counters.misses;
         if (stream_payloads) payload = {}; // pinned staging owns the bytes until its completion event
     }
     flush_batch();
@@ -572,14 +788,26 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     }
     constexpr int kZeroCopyParts = 2;  // blocks per item for kernel reads of pinned memory
     // Zero-copy misses: on the miss stream on GB10 (never faulted, fastest there); otherwise only without split mode.
-    if (!direct.empty()) tqllm_cuda::scatter_copy(direct.data(), int(direct.size()), split ? up : s.stream, kZeroCopyParts);
+    // Zero-copy kernel reads of pinned host memory only where the GPU reads host memory coherently (GB10): on PCIe GPUs
+    // they fault the card's front end under load (F25, G2: Xid 31/32 in this and other processes), so misses without a
+    // miss stream take the copy engine too
+    if (!direct.empty() && host_coherent()) {
+        s.counters.zero_copy_items += direct.size();
+        tqllm_cuda::scatter_copy(direct.data(), int(direct.size()), split ? up : s.stream, kZeroCopyParts);
+    } else
+        for (const auto & d : direct) { checked(cudaMemcpyAsync(d.dst, d.src, d.bytes, cudaMemcpyHostToDevice, split ? up : s.stream)); ++s.counters.miss_copies; }
+    if (!picked.empty()) tqllm_cuda::scatter_copy(picked.data(), int(picked.size()), up);
     if (s.staged_misses && dma_issued) {
         if (!s.staging_ready) checked(cudaEventCreateWithFlags(&s.staging_ready, cudaEventDisableTiming));
         checked(cudaEventRecord(s.staging_ready, up));
     }
-    if (split && (!scatter.empty() || !direct.empty() || dma_issued)) {
+    if (split && (!scatter.empty() || !direct.empty() || dma_issued || !picked.empty())) {
         if (!s.miss_done) checked(cudaEventCreateWithFlags(&s.miss_done, cudaEventDisableTiming));
         checked(cudaEventRecord(s.miss_done, up)); s.miss_pending = true;
+    }
+    if (s.park) {  // this layer runs now: its queued guesses are useless, its parked ones become dead letters
+        s.queue.layer_ran(layer); s.park->set_running(layer); s.park->layer_passed(layer);
+        if (split) s.pump();
     }
     s.missed.assign(ids.size(), 0);
     for (const auto & in : incoming) s.mark[in.first] = s.gen + 0x80000000u;  // tag misses for the per-assignment mask
@@ -588,6 +816,10 @@ std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & i
     s.counters.hits += needed.size() - incoming.size();
     std::vector<int> physical; physical.reserve(ids.size());
     for (int id : ids) { physical.push_back(s.where[id]); ++s.frequency[size_t(layer) * s.experts + id]; bank->ages[s.where[id]] = ++s.clock; }
+    for (int id : needed) {
+        const size_t k = size_t(layer) * s.experts + id;
+        s.heat[k] = s.heat_of(layer, id) + 1.f; s.heat_at[k] = s.layer_uses[size_t(layer)];
+    }
     bank->touched = ++s.clock; s.active = layer; return physical;
 }
 bool MixedExpertCache::prefetch_released(int layer, const std::vector<int> & ids, cudaStream_t copy) {
@@ -603,6 +835,20 @@ void MixedExpertCache::prefetch_impl(int layer, const std::vector<int> & ids, cu
     if (!s.prepacked || !s.registered || layer < 0 || layer >= s.layers) return;
     auto it = s.banks.find(layer); if (it == s.banks.end()) return;  // bank shape comes from a real prepare first
     auto * bank = it->second.get();
+    if (!host_coherent()) {
+        // PCIe: guesses go through the queue into the park (TQueue consumer); `copy` is not used, the link is the cache's own
+        if (!s.miss_stream || !s.park || State::expert_bytes(*bank) > s.space_bytes) { ++s.counters.pf_skipped; return; }
+        for (size_t q = 0; q < ids.size(); ++q) {
+            const int id = ids[q]; if (id < 0 || id >= s.experts) continue;
+            const TQKey key{layer, id};
+            if (s.park->holds(key) || std::find(bank->ids.begin(), bank->ids.end(), id) != bank->ids.end()) continue;
+            const auto before = s.queue.stats().pushed;
+            s.queue.push(key, after_release ? 0 : int(q) >= s.pf_strict_from ? 2 : 1);  // released: the next token's own experts
+            if (s.queue.stats().pushed != before) s.trace.note(TQTrace::Queued, key, -1, nullptr, nullptr, 0);
+        }
+        s.pump(); return;
+    }
+    if (s.tier) return;  // a host tier lends blocks to the TQueue link only
     // Keep the caller's rank order; entries from strict_from on (ranks 4-6) are only admitted over a stale or rarely
     // used victim (policy found by trace replay).
     std::vector<int> wanted; wanted.reserve(ids.size());
@@ -678,16 +924,99 @@ void MixedExpertCache::prefetch_impl(int layer, const std::vector<int> & ids, cu
     if (!bank->ready) checked(cudaEventCreateWithFlags(&bank->ready, cudaEventDisableTiming));
     checked(cudaEventRecord(bank->ready, copy)); bank->pending = true;
 }
+void MixedExpertCache::queue_refill(int layer, const std::vector<int> & ids) {
+    auto & s = *state_;
+    if (layer < 0 || layer >= s.layers) return;
+    std::vector<int> v;
+    for (int id : ids) if (id >= 0 && id < s.experts) v.push_back(id);
+    const uint64_t * f = s.frequency.data() + size_t(layer) * s.experts;
+    std::stable_sort(v.begin(), v.end(), [f](int a, int b) { return f[a] > f[b]; });
+    if (v.empty()) s.refill_queue.erase(layer); else s.refill_queue[layer].assign(v.begin(), v.end());
+}
+bool MixedExpertCache::refill_queued() const { return !state_->refill_queue.empty(); }
+bool MixedExpertCache::can_drip_refill() const {
+    const auto & s = *state_;
+    return s.prepacked && s.registered && !s.tier;
+}
+int MixedExpertCache::drip_refill(size_t budget) {
+    auto & s = *state_;
+    if (s.refill_queue.empty()) return 0;
+    if (!can_drip_refill()) { s.refill_queue.clear(); return 0; }  // pageable or tiered source: misses only
+    if (s.drip_flying) {
+        const cudaError_t q = cudaEventQuery(s.drip_done);
+        if (q == cudaErrorNotReady) return 0;
+        checked(q); s.drip_flying = false;
+    }
+    if (!s.drip) {
+        int least = 0, greatest = 0; checked(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        checked(cudaStreamCreateWithPriority(&s.drip, cudaStreamNonBlocking, least));
+        checked(cudaEventCreateWithFlags(&s.drip_done, cudaEventDisableTiming));
+    }
+    // the layers in the order they run: each bank's copies go together and its ready event follows them, so a layer's
+    // next prepare waits for its own copies only (an event after the whole batch held the first layer for all of it)
+    size_t per_layer = 0;
+    for (const auto & [layer, q] : s.refill_queue) {
+        const auto b = s.banks.find(layer);
+        if (b != s.banks.end()) per_layer = std::max(per_layer, State::expert_bytes(*b->second));
+    }
+    const size_t quota = drip_quota(budget, per_layer, s.refill_queue.size());
+    size_t used = 0; int issued = 0;
+    for (auto it = s.refill_queue.begin(); it != s.refill_queue.end() && used < budget;) {
+        const int layer = it->first; auto & q = it->second;
+        const auto b = s.banks.find(layer);
+        State::Bank * bank = b == s.banks.end() ? nullptr : b->second.get();
+        int here = 0;
+        while (bank && size_t(here) < quota && used < budget) {
+            int slot = -1;
+            for (int j = 0; j < bank->cap; ++j) if (bank->ids[size_t(j)] < 0) { slot = j; break; }
+            while (!q.empty() && std::find(bank->ids.begin(), bank->ids.end(), q.front()) != bank->ids.end()) q.pop_front();
+            const char * src = slot >= 0 && !q.empty() ? s.prepacked(layer, q.front()) : nullptr;
+            if (!src) { q.clear(); break; }  // no empty slot or nothing left
+            const int id = q.front(); q.pop_front();
+            if (!here && bank->pending && bank->ready) checked(cudaStreamWaitEvent(s.drip, bank->ready, 0));
+            size_t off = 0;
+            for (int p = 0; p < 3; ++p) {
+                const auto & d = bank->matrices[p];
+                checked(cudaMemcpyAsync(static_cast<char *>(const_cast<void *>(d.p)) + size_t(slot) * bank->stride[p], src + off, bank->stride[p],
+                                        cudaMemcpyHostToDevice, s.drip));
+                off += bank->stride[p];
+                if (bank->aux_stride[p]) {
+                    checked(cudaMemcpyAsync(static_cast<char *>(const_cast<void *>(d.aux)) + size_t(slot) * bank->aux_stride[p], src + off,
+                                            bank->aux_stride[p], cudaMemcpyHostToDevice, s.drip));
+                    off += bank->aux_stride[p];
+                }
+            }
+            // age 0: a queued expert the answer does not route to is the first victim, never one it uses
+            bank->ids[size_t(slot)] = id; bank->ages[size_t(slot)] = 0; bank->inflight[size_t(slot)] = 1;
+            s.counters.transfer_bytes += off; s.counters.pf_copy_bytes += off; ++s.prefetch_count;
+            used += off; ++issued; ++here;
+        }
+        if (here) {
+            if (!bank->ready) checked(cudaEventCreateWithFlags(&bank->ready, cudaEventDisableTiming));
+            checked(cudaEventRecord(bank->ready, s.drip)); bank->pending = true;
+        }
+        if (!bank || q.empty()) it = s.refill_queue.erase(it); else ++it;
+    }
+    if (tqllm::debug_on("drip")) {
+        size_t left = 0; for (const auto & [l, q] : s.refill_queue) left += q.size();
+        std::fprintf(stderr, "DRIP %d experts %.1f MB, %zu layers / %zu experts still queued\n", issued, used / 1048576.0, s.refill_queue.size(), left);
+    }
+    if (issued) { checked(cudaEventRecord(s.drip_done, s.drip)); s.drip_flying = true; }
+    return issued;
+}
 void MixedExpertCache::set_miss_stream(cudaStream_t m) {
     auto & s = *state_;
-    if (!m) { if (s.own_miss) checked(cudaStreamSynchronize(s.own_miss)); s.miss_stream = nullptr; return; }
+    if (!m) { if (s.own_miss) checked(cudaStreamSynchronize(s.own_miss)); s.miss_stream = nullptr; s.bound = nullptr; return; }
+    s.bound = m;
     if (!s.own_miss) {
         int least = 0, greatest = 0; checked(cudaDeviceGetStreamPriorityRange(&least, &greatest));
         checked(cudaStreamCreateWithPriority(&s.own_miss, cudaStreamNonBlocking, greatest));
     }
     s.miss_stream = s.own_miss;
 }
+void MixedExpertCache::release_miss_stream(cudaStream_t mine) { if (mine && state_->bound == mine) set_miss_stream(nullptr); }
 void MixedExpertCache::set_prefetch_strict(int from) { state_->pf_strict_from = from; }
+void MixedExpertCache::set_guess_link_depth(int depth) { state_->queue.set_max_inflight(depth); }
 bool MixedExpertCache::resident(int layer, int expert) const {
     const auto & s = *state_; auto it = s.banks.find(layer); if (it == s.banks.end()) return false;
     for (int id : it->second->ids) if (id == expert) return true;
@@ -716,10 +1045,32 @@ void MixedExpertCache::wait_misses() { state_->wait_misses_impl(); }
 uint64_t MixedExpertCache::prefetched() const { return state_->prefetch_count; }
 uint64_t MixedExpertCache::prefetch_used() const { return state_->prefetch_used; }
 void MixedExpertCache::set_prepacked(Prepacked p, bool registered) { state_->prepacked = std::move(p); state_->registered = registered; }
+void MixedExpertCache::set_host_tier(HostExpertTier * tier) {
+    auto & s = *state_; s.tier = tier;
+    if (tier) { s.prepacked = [tier](int layer, int id) -> const char * { return tier->find(layer, id); }; s.registered = true; }
+    else { s.prepacked = nullptr; s.registered = false; }
+}
+HostExpertTier * MixedExpertCache::host_tier() const { return state_->tier; }
+void MixedExpertCache::tier_before(cudaStream_t other) {
+    auto & s = *state_; if (!s.tier) return;
+    if (!s.order_ev) checked(cudaEventCreateWithFlags(&s.order_ev, cudaEventDisableTiming));
+    checked(cudaEventRecord(s.order_ev, s.miss_stream ? s.miss_stream : s.stream)); checked(cudaStreamWaitEvent(other, s.order_ev, 0));
+}
+void MixedExpertCache::tier_after(cudaEvent_t done) {
+    auto & s = *state_; if (!s.tier) return;
+    checked(cudaStreamWaitEvent(s.miss_stream ? s.miss_stream : s.stream, done, 0));
+}
 Mat MixedExpertCache::gate() const { if (state_->active < 0) throw std::logic_error("mixed cache: no active bank"); return state_->banks.at(state_->active)->matrices[0]; }
 Mat MixedExpertCache::up() const { if (state_->active < 0) throw std::logic_error("mixed cache: no active bank"); return state_->banks.at(state_->active)->matrices[1]; }
 Mat MixedExpertCache::down() const { if (state_->active < 0) throw std::logic_error("mixed cache: no active bank"); return state_->banks.at(state_->active)->matrices[2]; }
-ExpertCacheStats MixedExpertCache::stats() const { return state_->counters; }
+ExpertCacheStats MixedExpertCache::stats() const {
+    const auto & s = *state_; auto c = s.counters;
+    const auto & q = s.queue.stats();
+    c.pf_queued = q.pushed; c.pf_started = q.started; c.pf_expired = q.expired; c.pf_promoted = q.promoted; c.pf_shared = q.shared;
+    if (s.park) c.late_pickups = s.park->stats().late_hits;
+    return c;
+}
+void MixedExpertCache::dump_link(std::FILE * out, const char * why) const { state_->trace.dump(out, why); }
 size_t MixedExpertCache::peak_device_bytes() const { return state_->peak; }
 int MixedExpertCache::slots() const { auto & s = *state_; return s.layer_cap.empty() ? s.capacity : *std::max_element(s.layer_cap.begin(), s.layer_cap.end()); }
 int MixedExpertCache::slots(int layer) const { return state_->cap_of(layer); }
@@ -734,7 +1085,7 @@ void MixedExpertCache::set_layer_tiers(const std::vector<int> & floor, size_t ke
     auto & s = *state_; s.tier_keep = keep_bytes;
     if (int(floor.size()) != s.layers) throw std::invalid_argument("mixed cache: slot tiers need one floor per layer");
     if (s.layer_cap.empty()) s.layer_cap.assign(size_t(s.layers), s.capacity);
-    s.layer_target = s.layer_cap; s.layer_floor = floor;
+    s.layer_target = s.layer_cap; s.layer_floor = floor; s.layer_plan = s.layer_target;
     for (int l = 0; l < s.layers; ++l) s.layer_floor[size_t(l)] = std::clamp(floor[size_t(l)], 1, s.layer_target[size_t(l)]);
 }
 int MixedExpertCache::plan_slots(int layer) {
@@ -742,8 +1093,25 @@ int MixedExpertCache::plan_slots(int layer) {
     if (!s.banks.count(layer)) { s.choose_cap(layer); if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0); s.planned[size_t(layer)] = 1; }
     return s.cap_of(layer);
 }
+int MixedExpertCache::plan_slots_at_most(int layer, int slots) {
+    auto & s = *state_;
+    if (s.banks.count(layer)) return s.cap_of(layer);
+    if (s.layer_cap.empty()) s.layer_cap.assign(size_t(s.layers), s.capacity);
+    if (s.saved_temp_cap.empty()) s.saved_temp_cap.assign(size_t(s.layers), 0);
+    auto & saved = s.saved_temp_cap[size_t(layer)];
+    if (!saved) saved = s.cap_of(layer);
+    const int target = s.layer_target.empty() ? s.cap_of(layer) : s.layer_target[size_t(layer)];
+    s.layer_cap[size_t(layer)] = std::max(1, std::min(slots, target));
+    if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
+    s.planned[size_t(layer)] = 1;  // prepare builds it at this size (no choose_cap)
+    return s.layer_cap[size_t(layer)];
+}
 int MixedExpertCache::regrow(size_t keep_free) {
-    auto & s = *state_; if (s.layer_target.empty()) return 0;
+    auto & s = *state_; s.drip_quiesce(); if (s.layer_target.empty()) return 0;
+    // the targets go back to the plan: a shrink_to_free for an earlier request's state (a kept K/V grown for a longer
+    // prompt) lowered them, and every later short request then ran on the smaller banks with the memory left free
+    // (RTX 3090, 32K then 128K: 12.0 of 15.8 GB of banks and ~3.7 GB free for every short row after it)
+    if (!s.layer_plan.empty()) s.layer_target = s.layer_plan;
     int n = 0;
     // a bank below its target is rebuilt at the target now, with the experts it held: releasing it for a later prepare
     // let the bank refill take the freed memory first, and decode then built those layers' banks by evicting others
@@ -754,8 +1122,10 @@ int MixedExpertCache::regrow(size_t keep_free) {
         const size_t grow = size_t(s.layer_target[size_t(l)] - it->second->cap) * s.slot_bytes(l);
         if (fr < keep_free + grow) break;
         std::vector<int> held; for (int id : it->second->ids) if (id >= 0) held.push_back(id);
-        release_bank(l); ++n;
+        const int was = s.layer_cap[size_t(l)]; ++n;
         s.layer_cap[size_t(l)] = s.layer_target[size_t(l)];
+        if (s.rebuild_in_place(l, held, keep_free)) continue;
+        s.layer_cap[size_t(l)] = was; release_bank(l); s.layer_cap[size_t(l)] = s.layer_target[size_t(l)];
         if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
         s.planned[size_t(l)] = 1;  // built at the target, not sized again by choose_cap
         if (!held.empty()) { (void) prepare(l, held); wait_misses(); }
@@ -763,7 +1133,7 @@ int MixedExpertCache::regrow(size_t keep_free) {
     return n;
 }
 int MixedExpertCache::shrink_to_free(size_t need, int floor_slots) {
-    auto & s = *state_;
+    auto & s = *state_; s.drip_quiesce();
     if (s.layer_cap.empty()) s.layer_cap.assign(size_t(s.layers), s.capacity);
     std::vector<int> caps(size_t(s.layers)), floor(size_t(s.layers), std::max(1, floor_slots)); std::vector<size_t> sb(size_t(s.layers));
     for (int l = 0; l < s.layers; ++l) {
@@ -779,9 +1149,11 @@ int MixedExpertCache::shrink_to_free(size_t need, int floor_slots) {
         const uint64_t * fq = s.frequency.data() + size_t(l) * s.experts;  // the most-used experts stay
         std::stable_sort(held.begin(), held.end(), [&](int a, int b) { return fq[a] > fq[b]; });
         if (int(held.size()) > next[size_t(l)]) held.resize(size_t(next[size_t(l)]));
-        release_bank(l); ++n;
+        const int was = s.layer_cap[size_t(l)]; ++n;
         s.layer_cap[size_t(l)] = next[size_t(l)];
         if (!s.layer_target.empty()) s.layer_target[size_t(l)] = std::min(s.layer_target[size_t(l)], next[size_t(l)]);
+        if (s.rebuild_in_place(l, held, need)) continue;
+        s.layer_cap[size_t(l)] = was; release_bank(l); s.layer_cap[size_t(l)] = next[size_t(l)];
         if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
         s.planned[size_t(l)] = 1;  // built at this size, not sized again by choose_cap
         if (!held.empty()) { (void) prepare(l, held); wait_misses(); }
@@ -789,7 +1161,7 @@ int MixedExpertCache::shrink_to_free(size_t need, int floor_slots) {
     return n;
 }
 int MixedExpertCache::grow_into(size_t keep_free, int max_slots) {
-    auto & s = *state_;
+    auto & s = *state_; s.drip_quiesce();
     if (s.layer_cap.empty()) s.layer_cap.assign(size_t(s.layers), s.capacity);  // uniform slots: the per-layer caps start equal
     size_t per = 0; for (const auto & [l, b] : s.banks) per += s.slot_bytes(l);  // one more slot in every banked layer
     size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
@@ -802,12 +1174,19 @@ int MixedExpertCache::grow_into(size_t keep_free, int max_slots) {
         if (cap <= cur) continue;
         std::vector<int> want; std::vector<char> in(size_t(s.experts), 0);
         for (int id : it->second->ids) if (id >= 0) { want.push_back(id); in[size_t(id)] = 1; }
+        const std::vector<int> held = want;
         std::vector<int> order(size_t(s.experts)); for (int e = 0; e < s.experts; ++e) order[size_t(e)] = e;
         const uint64_t * fq = s.frequency.data() + size_t(l) * s.experts;
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return fq[a] > fq[b]; });
         for (int e : order) { if (int(want.size()) >= cap) break; if (!in[size_t(e)] && fq[e] > 0) { want.push_back(e); in[size_t(e)] = 1; } }
-        release_bank(l); ++n;
+        const int was = s.layer_cap[size_t(l)]; ++n;
         s.layer_cap[size_t(l)] = cap;
+        if (s.rebuild_in_place(l, held, keep_free)) {  // the held experts copied on the device; only the new ones come from the host
+            const std::vector<int> extra(want.begin() + std::ptrdiff_t(held.size()), want.end());
+            if (!extra.empty()) { (void) prepare(l, extra); wait_misses(); }
+            continue;
+        }
+        s.layer_cap[size_t(l)] = was; release_bank(l); s.layer_cap[size_t(l)] = cap;
         if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
         s.planned[size_t(l)] = 1;  // built at this size, not sized again by choose_cap
         if (!want.empty()) { (void) prepare(l, want); wait_misses(); }
@@ -824,6 +1203,7 @@ MixedExpertCache::BankLayout MixedExpertCache::bank_layout(int layer) const {
         BankLayout l; const auto & sp = s.saved_piece.at(layer);
         for (int i = 0; i < 6; ++i) { l.piece[i] = sp[size_t(i)]; l.block += sp[size_t(i)]; }
         if (!s.prepacked) return l;
+        if (s.tier) { l.host_tier = true; return l; }
         l.src0 = s.prepacked(layer, 0);
         if (!l.src0 || s.prepacked(layer, 1) != l.src0 + l.block) throw std::logic_error("mixed cache: prepacked blocks are not contiguous in the bank layout");
         return l;
@@ -836,6 +1216,7 @@ MixedExpertCache::BankLayout MixedExpertCache::bank_layout(int layer) const {
     }
     for (int i = 0; i < 6; ++i) l.block += l.piece[i];
     if (!s.prepacked) return l;  // sizes only
+    if (s.tier) { l.host_tier = true; return l; }
     l.src0 = s.prepacked(layer, 0);
     if (!l.src0 || s.prepacked(layer, 1) != l.src0 + l.block) throw std::logic_error("mixed cache: prepacked blocks are not contiguous in the bank layout");
     return l;
@@ -848,7 +1229,7 @@ MixedExpertCache::BankState MixedExpertCache::bank_state(int layer) const {
     return st;
 }
 void MixedExpertCache::bank_import(int layer, const BankState & st) {
-    auto & s = *state_; auto & b = *s.banks.at(layer);
+    auto & s = *state_; s.drip_quiesce(); auto & b = *s.banks.at(layer);
     if (int(st.ids.size()) != b.cap || int(st.ages.size()) != b.cap || int(st.freq.size()) != s.experts)
         throw std::invalid_argument("mixed cache: imported bank state has the wrong shape");
     b.ids = st.ids; b.ages = st.ages; std::fill(b.speculative.begin(), b.speculative.end(), 0); std::fill(b.inflight.begin(), b.inflight.end(), 0); std::fill(b.pf_age.begin(), b.pf_age.end(), 0);
@@ -897,13 +1278,35 @@ size_t MixedExpertCache::bank_bytes(int layer) const {
     return b;
 }
 void MixedExpertCache::release_bank(int layer) {
-    auto & s = *state_; const auto it = s.banks.find(layer); if (it == s.banks.end()) return;
+    auto & s = *state_;
+    const auto it = s.banks.find(layer);
+    if (it == s.banks.end()) { s.restore_temp_cap(layer); return; }
     s.wait_misses_impl(); checked(cudaDeviceSynchronize());  // no kernel or copy may still use the bank
+    if (s.tier && !host_coherent()) {  // its experts back to the host tier (a prompt borrowed the bank: decode needs them again)
+        auto & b = *it->second; std::vector<void *> dst; std::vector<const void *> src; std::vector<size_t> bytes;
+        for (int j = 0; j < b.cap; ++j) {
+            if (b.ids[size_t(j)] < 0) continue;
+            char * home = s.tier->demote(layer, b.ids[size_t(j)], s.tier_fence); if (!home) continue;
+            size_t off = 0;
+            for (int p = 0; p < 3; ++p) {
+                const auto & d = b.matrices[p];
+                dst.push_back(home + off); src.push_back(static_cast<const char *>(d.p) + size_t(j) * b.stride[p]); bytes.push_back(b.stride[p]); off += b.stride[p];
+                if (b.aux_stride[p]) { dst.push_back(home + off); src.push_back(static_cast<const char *>(d.aux) + size_t(j) * b.aux_stride[p]); bytes.push_back(b.aux_stride[p]); off += b.aux_stride[p]; }
+            }
+        }
+        // one copy each (a batched copy refuses the legacy default stream, which a cache built without a stream uses)
+        try { for (size_t q = 0; q < dst.size(); ++q) checked(cudaMemcpyAsync(dst[q], src[q], bytes[q], cudaMemcpyDeviceToHost, s.stream));
+              checked(cudaStreamSynchronize(s.stream)); }
+        catch (...) { s.tier->unpin_all(); throw; }
+        s.tier->unpin_all();
+    }
     for (int id : it->second->ids) if (id >= 0) ++s.counters.evictions;
+    s.refill_queue.erase(layer);
     if (s.active == layer) s.active = -1;
     ++s.counters.bank_drops; s.banks.erase(it);
+    s.restore_temp_cap(layer);
 }
-void MixedExpertCache::reset_usage() { auto & s = *state_; std::fill(s.frequency.begin(), s.frequency.end(), 0); }
+void MixedExpertCache::reset_usage() { auto & s = *state_; std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); }
 void MixedExpertCache::add_device_counters(uint64_t hits, uint64_t misses, uint64_t prefetched, uint64_t bytes) {
     auto & s = *state_; s.counters.hits += hits; s.counters.misses += misses; s.counters.transfer_bytes += bytes; s.prefetch_count += prefetched;
 }
@@ -923,7 +1326,8 @@ void apply_layer_slots(MixedExpertCache & cache, const std::string & experts_pat
 uint64_t MixedExpertCache::clock() const { return state_->clock; }
 void MixedExpertCache::set_clock(uint64_t c) { state_->clock = c; }
 void MixedExpertCache::clear() {
-    auto & s = *state_; s.wait_misses_impl(); checked(cudaStreamSynchronize(s.stream)); s.active = -1; s.banks.clear();
-    std::fill(s.frequency.begin(), s.frequency.end(), 0); s.counters = {}; s.peak = s.clock = 0;
+    auto & s = *state_; s.wait_misses_impl(); checked(cudaStreamSynchronize(s.stream)); s.active = -1; s.banks.clear(); s.refill_queue.clear();
+    for (size_t layer = 0; layer < s.saved_temp_cap.size(); ++layer) s.restore_temp_cap(int(layer));
+    std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); s.counters = {}; s.peak = s.clock = 0;
 }
 }

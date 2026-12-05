@@ -4,14 +4,19 @@
 #include "serve/monitor_server.hpp"
 #include "serve/scheduler.hpp"
 #include "serve/peer.hpp"
+#include "serve/state_peer.hpp"
 #include "serve/net.hpp"
 #include "serve/session.hpp"
 #include "serve/api_adapters.hpp"
+#include "serve/stream_heartbeat.hpp"
 #include "serve/jinja_template.hpp"
+#include "serve/embeddings.hpp"
+#include "serve/cuda_health.hpp"
 #include "gguf.hpp"
 #include "flags_gen.hpp"
 #if TQLLM_WITH_CUDA
 #include "kv_format.hpp"
+#include "models/qwen/qwen35/pplx_embed.hpp"
 #include "plugin_format.hpp"
 #endif
 #include "kv_store.hpp"
@@ -38,6 +43,7 @@
 #include <memory>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -133,26 +139,198 @@ int bind_socket(const std::string & host, uint16_t port) {
 void usage() {
     std::cerr << "usage: tqserve (--model-dir DIR | --model FILE [--tokenizer FILE]) [--host IPv4] [--port N] [--context N] [--max-tokens N] [--temperature|--temp T --top-p P --top-k K --presence-penalty X --repeat-penalty R --frequency-penalty F (defaults for requests that set none; default greedy, no penalty)] [--reasoning on|off] [--reasoning-effort low|medium|xhigh] [--reasoning-budget N (-1 unlimited, 0 end now; alias --thinking-budget)] [--reasoning-budget-message TEXT] [--reasoning-answer-reserve N (default 8192; 0 = llama.cpp: budget counts inside max_tokens)] [--jinja (default) | --no-jinja] [--chat-template-file FILE] [--chat-template-kwargs JSON] [--mmproj FILE [--image-min-tokens N] [--image-max-tokens N]] "
                  "[--system TEXT] [--name NAME] [--api-key KEY | --api-key-file FILE] [--np N] [--draft-max N (default: DFlash2 7, DSpark 3)] "
-                 "[--monitor-port N (optional separate dashboard port; default: API port)] [--repeat-limit N (default 256, 0 off)] [--peer http://HOST:PORT ...] [--list-kv] [--list-flags]\n"
+                 "[--monitor-port N (optional separate dashboard port; default: API port)] [--repeat-limit N (default 256, 0 off)] [--peer http://HOST:PORT ...] [--state-listen HOST:PORT] [--state-peer HOST:PORT ...] [--list-kv] [--list-flags]\n"
               << tqllm::engine_options_usage()
               << "  GET /admin/slots: allocated / active limit / busy / queued; POST /admin/slots {\"slots\": k}: live parallelism (np > 1)\n"
                  "  --np N: serve N requests concurrently (batched verify; drafts with -md, else one token per step); --context is split evenly across them\n"
                  "  --peer URL (repeatable, needs --np > 1): other tqserve boxes with the same model; each chat request goes to the box expected to\n"
                  "    answer first (free slots, decoding load, the K/V a slot already holds for the prompt); POST /admin/route reports a box's status\n";
 }
-// A generation that throws (e.g. a kernel launch that fails on a nearly full device) fails its own request only: the next
-// request starts at position 0 and resets the sequence state.
+// A generation that throws (e.g. a kernel launch that fails on a nearly full device) fails its own request only: `on_fail`
+// drops what the request half-wrote (the engine's prompt cache for its slot) and a pending CUDA error is cleared, so the
+// next request starts clean. A lost CUDA context (a kernel fault) fails the request and tqserve exits (cuda_health.hpp).
 const char * const kFailed = "generation failed: ";
-template <class F> tqserve::DecodeResult guarded(F && f) {
+// engine_thread: the engine runs here (no scheduler); with --np the scheduler's thread checks the context itself (a device
+// sync from every HTTP thread would stall the batch)
+template <class F, class G> tqserve::DecodeResult guarded(F && f, G && on_fail, bool engine_thread) {
+    tqserve::DecodeResult r;
+    if (const std::string lost = engine_thread ? tqserve::check_cuda_context() : tqserve::context_lost() ? std::string("lost earlier") : std::string();
+        !lost.empty()) {
+        r.error = std::string(kFailed) + "the CUDA context was lost by an earlier request (" + lost + "); tqserve is restarting";
+        return r;
+    }
     try {
+        static const int fault_at = tqllm::debug_int("cuda_fault");
+        static std::atomic<int> requests{0};
+#if TQLLM_WITH_CUDA
+        if (engine_thread && fault_at > 0 && ++requests == fault_at) tqllm_cuda::debug_device_fault();
+#endif
         return f();
     } catch (const std::exception & e) {
         std::cerr << "tqserve: " << kFailed << e.what() << "\n";
-        tqserve::DecodeResult r;
+        try { on_fail(); } catch (...) {}
         r.error = std::string(kFailed) + e.what();
+        if (engine_thread && !tqserve::check_cuda_context().empty()) r.error += " (the CUDA context is lost: tqserve is restarting)";
         return r;
     }
 }
+
+#if TQLLM_WITH_CUDA
+// A contextual embedding GGUF (pplx-embed-v2-context): POST /v1/embeddings only. Connections run on their own threads;
+// tokenizing runs in parallel, the forward passes one request at a time on the one GPU.
+int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & tokenizer, const std::string & host, int port,
+                     const std::string & name, const std::string & api_key) {
+    constexpr size_t kEmbedBatchTokens = 65536;
+    auto model = tqllm::PplxEmbedder::load(model_path, 0, tqllm::PplxEmbedder::Mode::fast);
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t n = tokenizer.warm_cache();
+        std::cerr << "tqserve: tokenizer piece cache warmed (" << n << " pieces, "
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s)\n";
+    }
+    {  // one short document and one query at load: lazy CUDA module loading, cuBLAS setup and the activation buffers
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<tqllm::EmbedInput> warm;
+        warm.push_back(tqllm::embed_document_input(tokenizer, model->prompt(), {"Warm-up document.", "Second chunk."}));
+        model->embed_many(warm);
+        warm.clear();
+        warm.push_back(tqllm::embed_query_input(tokenizer, model->prompt(), "warm-up query"));
+        model->embed_many(warm);
+        std::cerr << "tqserve: embedder warmed (" << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s)\n";
+    }
+    listener = bind_socket(host, static_cast<uint16_t>(port));
+    if (listener < 0) throw std::runtime_error("socket bind/listen failed (error " + std::to_string(tqnet::last_error()) + ")");
+    std::signal(SIGINT, stop_server);
+    std::signal(SIGTERM, stop_server);
+#ifdef SIGPIPE
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    std::cerr << "tqserve: engine turbo-tan/tqllm " TQLLM_COMMIT "\n";
+    std::cerr << "tqserve: embeddings on " << host << ':' << port << " (model=" << name << ", dim " << model->dim()
+              << ", POST /v1/embeddings)\n";
+    std::string models = "{\"object\":\"list\",\"data\":[{\"id\":";
+    tqserve::jstr(models, name);
+    models += ",\"object\":\"model\",\"owned_by\":\"tqllm\"}]}";
+    std::mutex gpu;
+    std::atomic<int> inflight{0};
+    // one thread per connection (at most 64): a slow client, or a long request, never holds up /health or another accept
+    auto handle = [&](int client) {
+            tqnet::set_recv_timeout(client, 30);
+            tqserve::Request request;
+            std::string error;
+            int status = 400;
+            std::string body;
+            if (!receive_request(client, request, error, status)) {
+                body = tqserve::json_error(error);
+            } else if (!api_key.empty() && request.authorization != "Bearer " + api_key) {
+                status = 401; body = tqserve::json_error("invalid or missing API key");
+            } else if (request.method == "GET" && request.path == "/health") {  // never waits for the GPU
+                status = 200; body = "{\"status\":\"ok\"}";
+            } else if (request.method == "GET" && request.path == "/v1/models") {
+                status = 200; body = models;
+            } else if (request.path != "/v1/embeddings") {
+                status = 404; body = tqserve::json_error("not found: this server serves an embedding model (POST /v1/embeddings)");
+            } else if (request.method != "POST") {
+                status = 405; body = tqserve::json_error("POST /v1/embeddings");
+            } else {
+                const auto t_start = std::chrono::steady_clock::now();
+                auto ms_since = [](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
+                const auto r = tqserve::parse_embed_request(std::string(request.body.begin(), request.body.end()));
+                const std::string dim_error = r.error.empty() ? tqserve::check_dimensions(r, model->dim()) : std::string();
+                if (!r.error.empty() || !dim_error.empty()) {
+                    status = 400; body = tqserve::json_error(r.error.empty() ? dim_error : r.error);
+                } else {
+                    try {
+                        std::vector<std::vector<float>> vectors;
+                        // tokenize the entries on worker threads (the tokenizer is read-only and its piece cache is shared)
+                        std::vector<tqllm::EmbedInput> ins(r.docs.size());
+                        std::vector<std::exception_ptr> errs(r.docs.size());
+                        {
+                            const size_t nt = std::min<size_t>(r.docs.size(), std::max(1u, std::thread::hardware_concurrency()));
+                            std::vector<std::thread> pool;
+                            for (size_t t = 0; t < nt; ++t)
+                                pool.emplace_back([&, t] {
+                                    for (size_t i = t; i < r.docs.size(); i += nt) {
+                                        try {
+                                            ins[i] = r.query ? tqllm::embed_query_input(tokenizer, model->prompt(), r.docs[i][0])
+                                                             : tqllm::embed_document_input(tokenizer, model->prompt(), r.docs[i]);
+                                        } catch (...) { errs[i] = std::current_exception(); }
+                                    }
+                                });
+                            for (auto & th : pool) th.join();
+                            for (auto & e : errs) if (e) std::rethrow_exception(e);
+                        }
+                        size_t request_tokens = 0;
+                        for (const auto & in : ins) request_tokens += in.ids.size();
+                        if (request_tokens > tqserve::kEmbedMaxTokens)
+                            throw std::invalid_argument("the request has " + std::to_string(request_tokens) + " tokens; the limit per request is " +
+                                                        std::to_string(tqserve::kEmbedMaxTokens));
+                        const double t_tok = ms_since(t_start);
+                        std::lock_guard<std::mutex> lock(gpu);  // one forward at a time on the one GPU; tokenizing runs outside it
+                        const auto t_gpu = std::chrono::steady_clock::now();
+                        std::vector<tqllm::EmbedInput> batch;
+                        size_t tokens = 0, batch_tokens = 0;
+                        auto flush = [&] {
+                            for (auto & v : model->embed_many(batch)) vectors.push_back(std::move(v));
+                            batch.clear(); batch_tokens = 0;
+                        };
+                        for (auto & in : ins) {  // entries run as segments of one pass, up to kEmbedBatchTokens (64K; the engine splits passes)
+                            if (in.ids.size() > model->max_tokens())
+                                throw std::invalid_argument("input of " + std::to_string(in.ids.size()) + " tokens; the model takes " +
+                                                            std::to_string(model->max_tokens()));
+                            if (!batch.empty() && batch_tokens + in.ids.size() > kEmbedBatchTokens) flush();
+                            tokens += in.ids.size();
+                            batch_tokens += in.ids.size();
+                            batch.push_back(std::move(in));
+                        }
+                        if (!batch.empty()) flush();
+                        const double t_fwd = ms_since(t_gpu);
+                        const auto t_out = std::chrono::steady_clock::now();
+                        status = 200; body = tqserve::embed_response(r, vectors, model->dim(), name, tokens);
+                        std::fprintf(stderr, "tqserve: embeddings %zu inputs, %zu tokens: parse + tokenize %.1f ms, forward %.1f ms, response %.1f ms\n",
+                                     r.docs.size(), tokens, t_tok, t_fwd, ms_since(t_out));
+                    } catch (const std::invalid_argument & e) {
+                        status = 400; body = tqserve::json_error(e.what());
+                    } catch (const std::exception & e) {
+                        std::cerr << "tqserve: embeddings failed: " << e.what() << "\n";
+                        status = 500; body = tqserve::json_error(std::string("embeddings failed: ") + e.what());
+                    }
+                }
+            }
+        tqnet::set_send_timeout(client, 30);  // a client that stops reading cannot hold its thread forever
+        send_all(client, response(status, body));
+        tqnet::close(client);
+    };
+    while (running) {
+        const int client = tqnet::accept(listener);
+        if (client < 0) {
+            const int e = tqnet::last_error();
+            if (!running || tqnet::interrupted(e)) break;
+            continue;
+        }
+        if (inflight >= 64) {
+            tqnet::set_send_timeout(client, 5);
+            send_all(client, response(503, tqserve::json_error("too many connections")));
+            tqnet::close(client);
+            continue;
+        }
+        ++inflight;
+        try {
+            std::thread([&, client] {
+                try { handle(client); }
+                catch (const std::exception & e) {
+                    std::fprintf(stderr, "tqserve: embeddings request failed: %s\n", e.what());
+                    send_all(client, response(500, tqserve::json_error(std::string("request failed: ") + e.what())));
+                    tqnet::close(client);
+                }
+                --inflight;
+            }).detach();
+        } catch (...) { --inflight; tqnet::close(client); }
+    }
+    for (; inflight > 0;) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return 0;
+}
+#endif
 
 } // namespace
 
@@ -164,6 +342,7 @@ void observe_result(const std::shared_ptr<tqserve::Monitor::Request> & observati
 }
 
 int main(int argc, char ** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--version") { std::printf("tqserve %s\n", TQLLM_COMMIT); return 0; }  // the engine commit (/health "engine")
     tqllm::check_env_flags("tqserve");
 #if TQLLM_WITH_CUDA
     tqserve::free_mb_probe() = [] {  // CUDA only: Metal has no free-memory query, and a fake "0 MB" misled (issue #24)
@@ -176,8 +355,12 @@ int main(int argc, char ** argv) {
     std::string system;  // none by default, like the Qwen3.5/3.8 chat template (--system sets one)
     std::string api_key;
     std::vector<tqserve::Peer> peers;  // --peer: other boxes this front door routes requests to
+    std::string state_host; uint16_t state_port = 0;  // --state-listen HOST:PORT: the internal conversation-state listener (link address)
+    std::vector<tqserve::Peer> state_peers;  // --state-peer HOST:PORT: the only listeners this box fetches states from
     uint32_t monitor_port = 0;
     bool reasoning = false;
+    bool reasoning_set = false;  // --reasoning given
+    bool effort_set = false;  // --reasoning-effort given (else a model may keep its own default)
     std::string effort = "xhigh";  // default reasoning_effort when a request does not set one
     int32_t thinking_budget = -1;  // default reasoning budget (llama.cpp --reasoning-budget): -1 unlimited, 0 end immediately, N tokens
     std::string budget_message;    // text forced before the end-of-thinking tag when the budget runs out (default none)
@@ -225,10 +408,11 @@ int main(int argc, char ** argv) {
                 const std::string setting = value();
                 if (setting != "on" && setting != "off") throw std::invalid_argument("--reasoning must be on or off");
                 reasoning = setting == "on";
+                reasoning_set = true;
             }
             else if (arg == "--system") system = value();
             else if (arg == "--name") name = value();
-            else if (arg == "--reasoning-effort") effort = value();
+            else if (arg == "--reasoning-effort") { effort = value(); effort_set = true; }
             else if (arg == "--reasoning-budget" || arg == "--thinking-budget") {
                 thinking_budget = std::stoi(value());
                 if (thinking_budget < -1) throw std::invalid_argument("reasoning budget must be >= -1");
@@ -260,6 +444,16 @@ int main(int argc, char ** argv) {
                 if (!tqserve::parse_peer(value(), p)) throw std::invalid_argument("--peer takes http://HOST:PORT");
                 peers.push_back(p);
             }
+            else if (arg == "--state-listen") {
+                tqserve::Peer p;
+                if (!tqserve::parse_peer(value(), p)) throw std::invalid_argument("--state-listen takes HOST:PORT (the link address, never the API port)");
+                state_host = p.host; state_port = p.port;
+            }
+            else if (arg == "--state-peer") {
+                tqserve::Peer p;
+                if (!tqserve::parse_peer(value(), p)) throw std::invalid_argument("--state-peer takes HOST:PORT");
+                state_peers.push_back(p);
+            }
             else if (arg == "--api-key") api_key = value();
             else if (arg == "--api-key-file") {
                 std::ifstream key_file(value());
@@ -278,13 +472,30 @@ int main(int argc, char ** argv) {
             return 2;
         }
         if (!peers.empty() && np < 2) throw std::invalid_argument("--peer needs --np N (N > 1): the router reads the slot scheduler");
+        if (state_port && (np < 2 || !engine.prompt_cache)) throw std::invalid_argument("--state-listen needs --np N (N > 1) and --prompt-cache on");
+        if (state_port && state_port == port && (state_host == host || state_host == "0.0.0.0" || host == "0.0.0.0"))
+            throw std::invalid_argument("--state-listen must not be the API address");
 
         std::cerr << "tqserve: loading model from " << model_path << "\n";
         tqllm::Tokenizer tokenizer;
         tokenizer.load(tokenizer_path);
+#if TQLLM_WITH_CUDA
+        if (tqllm::PplxEmbedder::is_embedding_gguf(model_path)) return serve_embeddings(model_path, tokenizer, host, port, name, api_key);
+#endif
         if (tokenizer.encode("</mm:think>").size() == 1) {  // MiniMax-M3: its own thinking tags; the answer follows the end tag
             auto & so = tqserve::serve_options();
             so.think_open = "<mm:think>"; so.think_close = "</mm:think>"; so.think_off = "</mm:think>";
+        }
+        if (tokenizer.encode("<|content_thinking|>").size() == 1) {  // Inkling-2: thinking message, then the answer message
+            auto & so = tqserve::serve_options();
+            // thinking off: the prompt opens the answer's text message (Inkling-2 has only effort levels, and at "none"
+            // it still writes a thinking message), as its template writes an earlier turn without reasoning; with tools
+            // the turn is the model's (it may open with a call)
+            so.think_open = "<|content_thinking|>"; so.think_close = "<|end_message|>";
+            so.think_off = "<|message_model|><|content_text|>"; so.think_off_without_tools = true; so.think_off_ends_at_close = true;
+            if (!effort_set) effort = "high";  // the checkpoint's default level (0.9), not xhigh (0.99)
+            if (!reasoning_set) reasoning = true;  // the template always opens a thinking message
+            so.keep_high = true;
         }
         std::string plugins_json;  // /health "plugins" (only when --plugin was given)
 #if !TQLLM_WITH_CUDA
@@ -344,6 +555,16 @@ int main(int argc, char ** argv) {
 #endif
         const uint32_t slot_context = model_ptr->context();  // the memory fit may have halved it
         tqllm::Model & model = *model_ptr;
+        {  // --lora: request defaults (ids in load order)
+            auto & ld = tqserve::lora_defaults();
+            ld.paths = engine.lora;
+            for (size_t i = 0; i < engine.lora.size(); ++i) ld.scales.push_back(engine.lora_init(i));
+        }
+        if (engine.split_layers && engine.tp_rank > 0) {  // --split layer: this rank follows rank 0's server
+            std::fprintf(stderr, "tqserve: --split layer rank %d loaded; following rank 0\n", engine.tp_rank);
+            model.follow();
+            return 0;
+        }
         std::unique_ptr<tqserve::Monitor> monitor;
         std::unique_ptr<tqserve::MonitorServer> monitor_server;
         {
@@ -355,13 +576,154 @@ int main(int argc, char ** argv) {
             (void)device;
 #endif
             monitor = std::make_unique<tqserve::Monitor>(tqserve::Monitor::Info{name, TQLLM_COMMIT, hostname, pci, slot_context, np});
+            std::vector<std::string> peer_labels;
+            for (const auto & peer : peers) peer_labels.push_back(peer.host + ":" + std::to_string(peer.port));
+            std::vector<tqserve::Monitor::ClusterDevice> devices;
+            if (engine.split_layers) {
+                for (int rank = 0; rank < engine.tp_world; ++rank) {
+                    tqserve::Monitor::ClusterDevice entry{rank, rank == engine.tp_rank ? pci : ""};
+                    if (rank == 0) entry.layer_start = 0;
+                    else if (size_t(rank - 1) < engine.split_at.size()) entry.layer_start = engine.split_at[size_t(rank - 1)];
+                    if (size_t(rank) < engine.split_at.size()) entry.layer_end = engine.split_at[size_t(rank)];
+                    devices.push_back(std::move(entry));
+                }
+            } else if (*pci) {
+                devices.push_back({engine.tp_rank, pci});
+            }
+            monitor->cluster(std::move(peer_labels), std::move(devices));
             monitor_server = std::make_unique<tqserve::MonitorServer>(*monitor, host, uint16_t(monitor_port), api_key, pci, uint16_t(port), monitor_port && monitor_port != port);
             std::cerr << "tqserve: monitor http://" << host << ':' << (monitor_port ? monitor_port : port) << "/monitor (read-only)\n";
         }
         std::unique_ptr<tqserve::Scheduler> scheduler;
         if (np > 1) scheduler = std::make_unique<tqserve::Scheduler>(tokenizer, model, slot_context);
+        // conversation states across boxes: the owner side (internal listener) and the fetch-vs-prefill rule of this box
+        const std::string state_addr = state_port ? state_host + ":" + std::to_string(state_port) : std::string();
+        static tqserve::LinkRate link_rate;
+        static const int fetch_stall_ms = tqllm::debug_int("state_fetch_stall");
+        if (state_port && scheduler) {
+            const int sfd = bind_socket(state_host, state_port);
+            if (sfd < 0) throw std::runtime_error("--state-listen: cannot bind " + state_addr);
+            std::cerr << "tqserve: conversation states on " << state_addr << " (internal: fetch / ack only)\n";
+            std::thread([sfd, &scheduler] {
+                for (;;) {
+                    const int c = tqnet::accept(sfd);
+                    if (c < 0) { if (!running) return; continue; }
+                    std::thread([c, &scheduler] {
+                        tqnet::set_recv_timeout(c, 10);
+                        tqserve::Request rq; std::string err; int st = 400;
+                        if (!receive_request(c, rq, err, st)) { send_all(c, response(st, tqserve::json_error(err))); tqnet::close(c); return; }
+                        try {
+                            const auto j = tqllm::parse_json(std::string(rq.body.begin(), rq.body.end()));
+                            if (rq.method == "POST" && rq.path == "/v1/state/fetch") {
+                                std::vector<uint32_t> tokens;
+                                if (const auto * t = j.get("tokens"); t && t->kind == tqllm::Json::Array) for (const auto & v : t->arr) tokens.push_back(uint32_t(v.num));
+                                const auto * e = j.get("entity"); const std::string entity = e && e->kind == tqllm::Json::String ? e->str : "";
+                                const auto * mb = j.get("max_bytes"); const size_t max_bytes = mb && mb->kind == tqllm::Json::Number ? size_t(mb->num) : tqserve::kStateFetchMax;
+                                const auto t0 = std::chrono::steady_clock::now();
+                                auto blob = scheduler->on_engine([&](tqllm::Model & m) { return m.export_state_for(tokens, entity); });  // entity checked there
+                                if (!blob) { send_all(c, response(404, tqserve::json_error("no kept state for this prompt"))); }
+                                else if (tqllm::encoded_size(*blob) > std::min(max_bytes, tqserve::kStateFetchMax)) { send_all(c, response(413, tqserve::json_error("state above the fetch ceiling"))); }
+                                else {
+                                    const bool ok = tqserve::send_state(c, *blob, fetch_stall_ms);
+                                    if (ok) scheduler->forget_held(blob->meta.tokens);  // the fetcher holds it now (its ack drops ours)
+                                    if (tqllm::debug_on("park")) std::fprintf(stderr, "tqserve: lent conv %llu (%u positions)%s\n",
+                                                                              (unsigned long long) blob->meta.conv, blob->meta.positions, ok ? "" : " NOT SENT");
+                                    std::fprintf(stderr, "tqserve: state served: %u positions, %.1f MB in %.0f ms%s\n", blob->meta.positions, double(tqllm::encoded_size(*blob)) / 1048576.0,
+                                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), ok ? "" : " (the fetcher went away)");
+                                }
+                            } else if (rq.method == "POST" && rq.path == "/v1/state/ack") {
+                                const auto * cv = j.get("conv");
+                                if (cv && cv->kind == tqllm::Json::Number) { const uint64_t conv = uint64_t(cv->num); scheduler->on_engine([conv](tqllm::Model & m) { m.release_state(conv); return 0; }); }
+                                send_all(c, response(200, "{}"));
+                            } else send_all(c, response(404, tqserve::json_error("not found")));
+                        } catch (const std::exception & ex) { send_all(c, response(400, tqserve::json_error(ex.what()))); }
+                        tqnet::close(c);
+                    }).detach();
+                }
+            }).detach();
+        }
+        // a follow-up whose kept state another box holds (owner = its state listener, positions = what it holds): fetch it
+        // into this box's park when that is cheaper than prefilling those positions here; logged either way
+        auto fetch_if_cheaper = [&](const tqserve::ChatRequest & req, const tqserve::Peer & owner, double held) {
+            if (!scheduler || held <= 0) return;
+            tqserve::DecodeResult tmp; uint32_t count = 0;
+            const auto tokens = tqserve::prepare(tokenizer, req, slot_context, tmp, count);
+            if (!tmp.error.empty()) return;
+            const uint32_t local = scheduler->on_engine([&](tqllm::Model & m) { uint32_t b = 0; for (int s = 0; s < m.slots(); ++s) b = std::max(b, m.prefix_reuse(s, tokens)); return b; });
+            const std::string who = owner.host + ":" + std::to_string(owner.port);
+            if (held <= double(local) + 64) { std::fprintf(stderr, "tqserve: state fetch from %s skipped: this box already holds %u of ~%.0f positions\n", who.c_str(), local, held); return; }
+            const double prefill = std::max(500.0, scheduler->prefill_tps());
+            auto decide = [&](uint32_t positions, size_t bytes) {
+                const double saved = positions > local ? double(positions - local) : 0.0, prefill_s = saved / prefill, fetch_s = double(bytes) / link_rate.get() + 0.02;
+                const bool go = fetch_s < prefill_s;
+                std::fprintf(stderr, "tqserve: state fetch from %s: %s (%u positions, local %u, %.1f MB at %.2f GB/s = %.0f ms vs prefill %.0f positions at %.0f tok/s = %.0f ms)\n",
+                             who.c_str(), go ? "fetch" : "prefill", positions, local, double(bytes) / 1048576.0, link_rate.get() / 1e9, fetch_s * 1e3, saved, prefill, prefill_s * 1e3);
+                return go;
+            };
+            auto adopt = [&](tqllm::StateBlob b) { return scheduler->on_engine([&](tqllm::Model & m) { return m.adopt_state(std::move(b)); }); };
+            const auto r = tqserve::fetch_state(owner, tokens, "", link_rate, decide, adopt);
+            if (r.ok) std::fprintf(stderr, "tqserve: state fetched from %s: %u positions, %.1f MB in %.0f ms (%.2f GB/s)\n", who.c_str(), r.positions,
+                                   double(r.bytes) / 1048576.0, r.seconds * 1e3, r.seconds > 0 ? double(r.bytes) / r.seconds / 1e9 : 0.0);
+            else if (r.why != "prefill is cheaper") std::fprintf(stderr, "tqserve: state fetch from %s failed: %s; prefilling here\n", who.c_str(), r.why.c_str());
+        };
         std::atomic<int> inflight{0};
         std::mutex generation_mutex;
+        // one slot: after a chat reply the engine may prefill the reply as the client will return it (Engine::prefill_ahead).
+        // It runs here under the generation lock, so a request that arrives first is served first (and cancels it); a
+        // request that arrives during it waits for the tokens it would prefill itself when the expectation holds.
+        struct AheadWorker {
+            tqllm::Model & model;
+            std::mutex & generation;
+            std::mutex m;
+            std::condition_variable cv;
+            // the expected next prompt, rendered and tokenized on this thread (off the reply's path)
+            std::function<std::vector<uint32_t>()> next;
+            uint64_t posted = 0;  // counts posts: a post or cancel during the rendering makes that rendering stale
+            bool stop = false;
+            std::thread t;
+            AheadWorker(tqllm::Model & mo, std::mutex & g) : model(mo), generation(g), t([this] { run(); }) {}
+            ~AheadWorker() {
+                { std::lock_guard<std::mutex> l(m); stop = true; }
+                cv.notify_all();
+                t.join();
+            }
+            void post(std::function<std::vector<uint32_t>()> f) {
+                { std::lock_guard<std::mutex> l(m); next = std::move(f); ++posted; }
+                cv.notify_all();
+            }
+            void cancel() { std::lock_guard<std::mutex> l(m); next = nullptr; ++posted; }
+            void run() {
+                for (;;) {
+                    {
+                        std::unique_lock<std::mutex> l(m);
+                        cv.wait(l, [&] { return stop || next; });
+                        if (stop) return;
+                    }
+                    std::vector<uint32_t> p;
+                    uint64_t mine = 0;
+                    try {
+                        std::function<std::vector<uint32_t>()> f;
+                        { std::lock_guard<std::mutex> l(m); f = next; mine = posted; }
+                        if (f) p = f();
+                    } catch (const std::exception & e) {
+                        std::cerr << "tqserve: next prompt for the idle prefill: " << e.what() << "\n";
+                    }
+                    std::lock_guard<std::mutex> g(generation);
+                    {
+                        std::lock_guard<std::mutex> l(m);
+                        if (!next || posted != mine) continue;  // a request came first, or a newer reply was posted
+                        next = nullptr;
+                    }
+                    if (p.empty()) continue;
+                    try {
+                        model.select_slot(0);
+                        model.prefill_ahead(0, p);
+                    } catch (const std::exception & e) {
+                        std::cerr << "tqserve: idle prefill failed: " << e.what() << "\n";
+                    }
+                }
+            }
+        } ahead_worker{model, generation_mutex};
         listener = bind_socket(host, static_cast<uint16_t>(port));
         if (listener < 0) throw std::runtime_error("socket bind/listen failed (error " + std::to_string(tqnet::last_error()) + ")");
         std::signal(SIGINT, stop_server);
@@ -369,6 +731,7 @@ int main(int argc, char ** argv) {
 #ifdef SIGPIPE
         std::signal(SIGPIPE, SIG_IGN);
 #endif
+    bool template_effort = false;  // the chat template reads reasoning_effort (the monitor chat then offers the levels)
     tqserve::PromptRenderer renderer;
     tqllm::Json default_kwargs;
     if (use_jinja || !template_file.empty()) {
@@ -411,9 +774,15 @@ int main(int argc, char ** argv) {
                 try { default_kwargs = tqllm::parse_json(template_kwargs_text); } catch (const std::exception & e) { std::cerr << "tqserve: --chat-template-kwargs: " << e.what() << "\n"; return 2; }
             }
             std::cerr << "tqserve: chat template: Jinja (" << src.size() << " bytes), llama.cpp's engine\n";
+            template_effort = src.find("reasoning_effort") != std::string::npos;
         }
     }
 
+        if (monitor) {  // levels: the template's reasoning_effort, or the native Qwen layout where the server writes the effort text
+            std::string def = effort == "minimal" ? "low" : (effort == "high" || effort == "max") ? "xhigh" : effort;
+            monitor->reasoning(reasoning, (template_effort || !renderer) ? std::vector<std::string>{"low", "medium", "xhigh"}
+                                                                         : std::vector<std::string>{}, def);
+        }
         std::cerr << "tqserve: engine turbo-tan/tqllm " TQLLM_COMMIT "\n";
         std::cerr << "tqserve: listening on " << host << ':' << port << " (model=" << name
                   << ", context=" << slot_context << (np > 1 ? " per slot, slots=" + std::to_string(np) : std::string())
@@ -472,7 +841,7 @@ int main(int argc, char ** argv) {
                 std::string fit;  // what the memory fit chose (KV, context, buffers); quotes cannot occur in it
                 for (char ch : model.fit_note()) if (ch != '"' && ch != '\\') fit += ch;
                 body = "{\"status\":\"ok\",\"engine\":\"" TQLLM_COMMIT "\",\"context\":" + std::to_string(model.context()) +
-                       ",\"fit\":\"" + fit + "\"" +
+                       ",\"fit\":\"" + fit + "\"" + (model.kernels().empty() ? std::string() : ",\"kernels\":\"" + model.kernels() + "\"") +
                        (plugins_json.empty() ? std::string() : ",\"plugins\":[" + plugins_json + "]") + "}";
             } else if (request.path == "/admin/slots" && (request.method == "GET" || request.method == "POST")) {
                 // live parallelism: POST {"slots": k} admits at most k requests at once (1 .. --np), no reload
@@ -498,12 +867,39 @@ int main(int argc, char ** argv) {
                     status = 400;
                     body = tqserve::json_error("routing needs --np N (N > 1)");
                 } else {
-                    body = tqserve::status_json(scheduler->route_status(std::string(request.body.begin(), request.body.end())));
+                    auto b = scheduler->route_status(std::string(request.body.begin(), request.body.end()));
+                    b.state = state_addr;
+                    body = tqserve::status_json(b);
                 }
             } else if (request.method == "GET" && (request.path == "/v1/models" || request.path == "/v1/models/" + name)) {
                 body = "{\"object\":\"list\",\"data\":[{\"id\":";
                 tqserve::jstr(body, name);
                 body += ",\"object\":\"model\",\"owned_by\":\"tqllm\"}]}";
+            } else if (request.path == "/lora-adapters" && (request.method == "GET" || request.method == "POST")) {
+                // llama.cpp's endpoint: GET lists [{"id", "path", "scale"}]; POST [{"id": N, "scale": S}] sets the scales of
+                // requests without a "lora" field (adapters not listed keep theirs)
+                auto & ld = tqserve::lora_defaults();
+                std::lock_guard<std::mutex> lk(ld.mu);
+                if (request.method == "POST") {
+                    std::string err;
+                    std::vector<float> sc = ld.scales;
+                    try {
+                        const auto root = tqllm::parse_json(std::string(request.body.begin(), request.body.end()));
+                        if (tqserve::read_lora_list(root, sc, err)) ld.scales = sc;
+                    } catch (const std::exception & e) { err = e.what(); }
+                    if (!err.empty()) status = 400, body = tqserve::json_error(err);
+                }
+                if (status == 200) {
+                    body = "[";
+                    for (size_t i = 0; i < ld.paths.size(); ++i) {
+                        body += std::string(i ? "," : "") + "{\"id\":" + std::to_string(i) + ",\"path\":";
+                        tqserve::jstr(body, ld.paths[i]);
+                        char num[32];
+                        std::snprintf(num, sizeof num, "%g", double(ld.scales[i]));
+                        body += std::string(",\"scale\":") + num + "}";
+                    }
+                    body += "]";
+                }
             } else if (request.method == "POST" && request.path == "/v1/messages/count_tokens") {
                 body = "{\"input_tokens\":" + std::to_string(request.body.size() / 4) + "}";  // estimate (Claude Code asks)
             } else if (request.method == "POST" && tqserve::api_for_path(request.path) != tqserve::Api::None) {
@@ -515,6 +911,7 @@ int main(int argc, char ** argv) {
                 else if (api == tqserve::Api::Messages) in = tqserve::messages_to_chat(in, adapt_error);
                 std::unique_lock<std::mutex> generation_lock(generation_mutex, std::defer_lock);
                 if (!scheduler) generation_lock.lock();
+                if (!scheduler) ahead_worker.cancel();
                 auto parsed = adapt_error.empty()
                     ? tqserve::parse_request(in, max_tokens, system, chat, reasoning, effort, renderer ? &renderer : nullptr, &default_kwargs)
                     : tqserve::ChatRequest{};
@@ -527,31 +924,75 @@ int main(int argc, char ** argv) {
                     for (size_t i = 0; i < peers.size(); ++i)
                         asks.emplace_back([&, i] { boxes[i + 1] = tqserve::peer_status(peers[i], parsed.prompt_text, request.authorization, 100); });
                     boxes[0] = scheduler->route_status(parsed.prompt_text);
+                    boxes[0].state = state_addr;
+                    boxes[0].helped = engine.split_experts && engine.tp_rank == 0;
                     for (auto & t : asks) t.join();
                     const double prompt = double(parsed.prompt_text.size()) / scheduler->chars_per_token();
                     const double gen = std::min<double>(parsed.max_tokens, 512);
                     static std::vector<std::atomic<int>> inflight(peers.size() + 1);  // routed here, not finished
                     static std::vector<tqserve::PeerMemory> memory(peers.size() + 1);  // last answer per peer (router.hpp)
                     static std::mutex route_mutex;
-                    int pick = 0;
+                    int pick = 0; tqserve::RoutePick rp;
+                    uint64_t route_id = 0;
+                    std::vector<bool> answered;
+                    for (const auto & box : boxes) answered.push_back(box.ok);
                     {
                         std::lock_guard<std::mutex> lk(route_mutex);
                         for (size_t i = 0; i < boxes.size(); ++i) {
                             boxes[i].inflight = inflight[i].load();
                             if (i > 0) boxes[i] = tqserve::remembered_status(boxes[i], memory[i]);
                         }
-                        pick = tqserve::pick_box(boxes, prompt, gen);
+                        // the last known holder of this conversation survives a late status answer (router.hpp HolderMemory)
+                        static tqserve::HolderMemory holders;
+                        const double now_s = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                        const size_t hkey = tqserve::HolderMemory::key(parsed.prompt_text);
+                        holders.note(boxes, hkey, now_s);
+                        holders.apply(boxes, hkey, now_s);
+                        rp = tqserve::pick_box_fetch(boxes, prompt, gen, link_rate.get());
+                        pick = rp.box;
+                        if (monitor) route_id = monitor->route(boxes, answered, rp, link_rate.measured());
+                        holders.served(hkey, pick, prompt, now_s);
+                        if (tqllm::debug_on("route"))
+                            std::fprintf(stderr, "tqserve: route key %zx -> box %d (reuse b0 %.0f b1 %.0f, fetch from %d)\n", hkey & 0xffffff, pick,
+                                         boxes[0].reuse, boxes.size() > 1 ? boxes[1].reuse : 0.0, rp.owner);
                         ++inflight[size_t(pick)];
+                        if (tqllm::debug_on("route")) {
+                            std::string line = "tqserve: route -> box " + std::to_string(pick) + " |";
+                            for (size_t i = 0; i < boxes.size(); ++i) {
+                                const auto & b = boxes[i];
+                                char buf[160];
+                                std::snprintf(buf, sizeof buf, " b%zu ok %d free %d busy %d queued %d inflight %d reuse %.0f cost %.2f", i, int(b.ok),
+                                              b.free, b.busy, b.queued, b.inflight, b.reuse, b.ok ? tqserve::route_cost(b, prompt, gen) : -1.0);
+                                line += buf;
+                            }
+                            std::fprintf(stderr, "%s\n", line.c_str());
+                        }
+                    }
+                    // the state to fetch (router-set only): "owner state address;positions=N"
+                    const std::string owner_hint = rp.owner >= 0 ? boxes[size_t(rp.owner)].state + ";positions=" + std::to_string(int64_t(boxes[size_t(rp.owner)].reuse)) : std::string();
+                    if (rp.owner >= 0 && tqllm::debug_on("route")) std::fprintf(stderr, "tqserve: route -> box %d fetching from box %d (%s, %.0f ms priced)\n", pick, rp.owner, owner_hint.c_str(), rp.fetch_s * 1e3);
+                    if (pick == 0 && rp.owner > 0) {  // served here, from a peer's state
+                        tqserve::Peer o; double held = 0;
+                        if (tqserve::parse_state_owner(owner_hint, o, held)) fetch_if_cheaper(parsed, o, held);
                     }
                     if (pick > 0) {
                         const auto & peer = peers[size_t(pick - 1)];
-                        const bool sent = tqserve::peer_proxy(peer, tqserve::forward_bytes(request, peer), client);
+                        const bool sent = tqserve::peer_proxy(peer, tqserve::forward_bytes(request, peer, owner_hint), client);
                         --inflight[size_t(pick)];
+                        if (monitor) monitor->route_forwarded(route_id, sent);
                         if (sent) { tqnet::close(client); return; }
                         std::fprintf(stderr, "tqserve: peer %s:%u did not take the request; serving it here\n", peer.host.c_str(), unsigned(peer.port));
                         ++inflight[0];
                     }
                     local_routed = &inflight[0];
+                } else if (parsed.ok && adapt_error.empty() && scheduler && request.routed && !request.state_owner.empty()) {
+                    // routed here with a state to fetch: only from a listener this box was told about (--state-peer)
+                    tqserve::Peer o; double held = 0;
+                    if (tqserve::parse_state_owner(request.state_owner, o, held)) {
+                        const bool known = std::any_of(state_peers.begin(), state_peers.end(), [&](const tqserve::Peer & p) { return p.host == o.host && p.port == o.port; });
+                        if (known) fetch_if_cheaper(parsed, o, held);
+                        else std::fprintf(stderr, "tqserve: state owner %s:%u is not a --state-peer: ignored\n", o.host.c_str(), unsigned(o.port));
+                    }
                 }
                 if (monitor && parsed.ok) parsed.observation = monitor->begin();
                 if (!adapt_error.empty()) { parsed.ok = false; parsed.error = adapt_error; }
@@ -567,34 +1008,46 @@ int main(int argc, char ** argv) {
                         parsed.thinking = false;
                     }
                 }
+                // --prompt-cache on (or not given: an engine may keep the cache by default, Flash-Next does), after a chat reply: the
+                // engine may prefill the reply as the client will return it while the server is idle (Engine::prefill_ahead; an
+                // engine that keeps no cache returns at once). Not for tool calls (the next request follows at once) or image prompts.
+                auto prefill_ahead = [&](const tqserve::DecodeResult & reply) {
+                    if ((!engine.prompt_cache && engine.prompt_cache_set) || scheduler || !chat || !reply.error.empty() || !reply.tool_calls.empty() || !parsed.images.empty()) return;
+                    // rendered on the worker: a non-streamed reply is sent without waiting for it
+                    ahead_worker.post([&tokenizer, &renderer, &default_kwargs, body = in, reply, max_tokens, system, reasoning, effort] {
+                        const auto prefix = tqserve::next_prompt_prefix(body, reply, tqserve::returns_reasoning(body), max_tokens, system, reasoning,
+                                                                        effort, renderer ? &renderer : nullptr, &default_kwargs);
+                        return prefix.empty() ? std::vector<uint32_t>{} : tokenizer.encode(prefix);
+                    });
+                };
                 if (!parsed.ok) {
                     status = 400;
                     body = tqserve::json_error(parsed.error);
                 } else if (parsed.stream) {
                     send_all(client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
                                      "Connection: close\r\n\r\n");
-                    // SSE comments every 10 s until the first token: a long prefill otherwise looks like a dead connection to
-                    // clients with a read timeout (agents on 200K contexts)
-                    std::mutex ka_mx; std::condition_variable ka_cv; bool ka_stop = false;
-                    auto raw = [&](const std::string & d) { std::lock_guard<std::mutex> lk(ka_mx); return send_all(client, d); };
-                    std::thread keepalive([&] {
-                        std::unique_lock<std::mutex> lk(ka_mx);
-                        while (!ka_cv.wait_for(lk, std::chrono::seconds(10), [&] { return ka_stop; }))
-                            if (!send_all(client, ": keepalive\n\n")) break;
-                    });
-                    auto stop_keepalive = [&] { { std::lock_guard<std::mutex> lk(ka_mx); ka_stop = true; } ka_cv.notify_all(); };
-                    struct KeepaliveJoin { std::function<void()> stop; std::thread & t; ~KeepaliveJoin() { stop(); if (t.joinable()) t.join(); } } ka_join{stop_keepalive, keepalive};
+                    // a heartbeat whenever the answer is quiet for 5 s (prefill, a tool call held back): a real event of
+                    // the stream's API, so agent clients with an event-idle watchdog keep the stream (stream_heartbeat.hpp)
                     std::unique_ptr<tqserve::ResponsesSse> rsse;
                     std::unique_ptr<tqserve::MessagesSse> msse;
+                    auto raw = [&](const std::string & d) { return send_all(client, d); };
                     if (api == tqserve::Api::Responses) { rsse = std::make_unique<tqserve::ResponsesSse>(name, raw); rsse->begin(); }
                     if (api == tqserve::Api::Messages) { msse = std::make_unique<tqserve::MessagesSse>(name, raw); msse->begin(); }
-                    auto send = [&](const std::string & d) { return rsse ? rsse->feed(d) : msse ? msse->feed(d) : raw(d); };
+                    tqserve::StreamHeartbeat heartbeat(std::chrono::seconds(5), [&] {
+                        return rsse ? rsse->heartbeat() : msse ? msse->heartbeat() : raw(": keepalive\n\n");
+                    });
+                    auto send = [&](const std::string & d) {
+                        std::lock_guard<std::mutex> lk(heartbeat.lock());
+                        const bool ok = rsse ? rsse->feed(d) : msse ? msse->feed(d) : raw(d);
+                        heartbeat.wrote();
+                        return ok;
+                    };
                     auto run_stream = [&](const tqserve::ChatRequest & r, tqserve::StreamWriter & w) {
-                        auto on_tokens = [&](const std::vector<uint32_t> & ids) { stop_keepalive(); return w.update(ids); };
+                        auto on_tokens = [&](const std::vector<uint32_t> & ids) { return w.update(ids); };
                         auto result = guarded([&] {
                             return scheduler ? scheduler->submit_stream(r, on_tokens)
                                              : tqserve::decode_stream(tokenizer, model, r, slot_context, on_tokens);
-                        });
+                        }, [&] { if (!scheduler) model.spec_abort(0); }, !scheduler);
                         observe_result(r.observation, result);
                         return result;
                     };
@@ -635,14 +1088,17 @@ int main(int argc, char ** argv) {
                         const auto generated = run_stream(parsed, out);
                         if (!generated.error.empty()) out.error(generated.error);
                         else out.close(generated);
+                        prefill_ahead(generated);
                     }
                     if (!scheduler) model.set_continuation(0);  // a thinking budget's held phase 1 state, if phase 2 did not run
                     if (parsed.observation) parsed.observation->finish();
+                    heartbeat.stop();  // before the socket closes (its number may be reused at once)
                     tqnet::close(client);
                     return;
                 } else {
                     auto run = [&](const tqserve::ChatRequest & r) {
-                        auto result = guarded([&] { return scheduler ? scheduler->submit(r) : tqserve::decode(tokenizer, model, r, slot_context); });
+                        auto result = guarded([&] { return scheduler ? scheduler->submit(r) : tqserve::decode(tokenizer, model, r, slot_context); },
+                                              [&] { if (!scheduler) model.spec_abort(0); }, !scheduler);
                         observe_result(r.observation, result);
                         return result;
                     };
@@ -678,6 +1134,7 @@ int main(int argc, char ** argv) {
                         }
                     } else {
                         generated = run(parsed);
+                        prefill_ahead(generated);
                     }
                     if (!scheduler) model.set_continuation(0);
                     if (!generated.error.empty()) {
@@ -692,7 +1149,7 @@ int main(int argc, char ** argv) {
                 if (parsed.observation) parsed.observation->finish(status == 200 ? "complete" : "failed");
                 if (status != 200 && api == tqserve::Api::Messages) body = tqserve::messages_error(body);
             } else {
-                const bool known_path = request.path == "/health" || request.path == "/v1/models" || request.path == "/admin/slots" || request.path == "/admin/route" ||
+                const bool known_path = request.path == "/health" || request.path == "/v1/models" || request.path == "/admin/slots" || request.path == "/admin/route" || request.path == "/lora-adapters" ||
                     request.path == "/v1/models/" + name || tqserve::api_for_path(request.path) != tqserve::Api::None;
                 status = known_path ? 405 : 404;
                 body = tqserve::json_error(known_path ? "method not allowed" : "not found");

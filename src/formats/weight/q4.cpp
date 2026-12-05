@@ -3,6 +3,7 @@
 #include "dequant.hpp"
 #include "quant_kernels.cuh"
 #include "weight_format.hpp"
+#include "debug.hpp"
 
 #include <atomic>
 #include <cstdlib>
@@ -36,7 +37,7 @@ constexpr uint32_t ID_U4H = 1001, ID_W4S = 1002, ID_K4 = 1003, ID_K3 = 1004, /* 
 // u4h (engine id 1001): 4-bit codes in 16-groups (element 4u + j -> byte (u / 2) * 4 + j, nibble u % 2),
 // FP16 (scale, min) per 32. Produced from Q4_K (drafter) or non-uniform Q4_0.
 struct U4h : WeightFormat {
-    int max_exact_cols() const override { return 32; }
+    int max_exact_cols() const override { return 64; }
     const char * name() const override { return "U4H"; }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                      const int * counts, const int * groups, int capacity, int experts,
@@ -87,7 +88,7 @@ struct U4h : WeightFormat {
 // K4 (engine id 1003): native Q4_K, u4h codes + the raw 16-byte Q4_K superblock header (d, dmin, 6-bit scales / mins)
 // per 256 weights: 4.5 bpw on the device instead of u4h's 5.0.
 struct K4 final : WeightFormat {
-    int max_exact_cols() const override { return 32; }
+    int max_exact_cols() const override { return 64; }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                      const int * counts, const int * groups, int capacity, int experts,
                      int topk, bool per_expert_input, cudaStream_t stream) const override {
@@ -141,7 +142,7 @@ struct K4 final : WeightFormat {
 
 // IQ3X (engine id 1007): native IQ3_XXS, per 32 weights 12 B (grid-index bytes + scale/sign word) + 4 B per 256 (d).
 struct Iq3x final : WeightFormat {
-    int max_exact_cols() const override { return 32; }
+    int max_exact_cols() const override { return 64; }
     int u4h_id() const override { return 5; }
     bool has_expert_matvec() const override { return true; }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
@@ -225,7 +226,7 @@ struct IQ3_XXS final : WeightFormat {
 // IQ3 (engine id 1006): native IQ3_S, per 32 weights 12 B (grid-index low bytes, sign bytes) + per 256 a 16-byte record
 // (d, qh[8], scales[4], pad): 3.5 bpw on the device.
 struct Iq3 final : WeightFormat {
-    int max_exact_cols() const override { return 32; }
+    int max_exact_cols() const override { return 64; }
     int u4h_id() const override { return 4; }
     bool has_expert_matvec() const override { return true; }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
@@ -327,7 +328,7 @@ struct IQ3_S final : WeightFormat {
 // unchanged 8-byte record per 256 weights (d, scales_h, scales_l), on the 16-row split-K kernel (<= 16 columns; wider
 // batches dequantise to FP16). 4.25 bpw on the device, same as the file.
 struct Iq4n final : WeightFormat {
-    int max_exact_cols() const override { return 32; }
+    int max_exact_cols() const override { return 64; }
     int u4h_id() const override { return 13; }
     bool has_expert_matvec() const override { return true; }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
@@ -373,11 +374,30 @@ struct Iq4n final : WeightFormat {
         tqllm_cuda::iq4n_dequant_h(static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux), out, m.rows,
                                    m.cols, s);
     }
+    // int8 prefill: the int8 operand and row scales of dequant_h + int8_quant_rows in one pass over the 4-bit data
+    static bool twopass() {
+        static const bool v = tqllm::debug_on("iq4_i8_twopass");  // A/B: dequant_h + int8_quant_rows
+        return v;
+    }
+    bool has_dequant_i8() const override { return !twopass(); }
+    bool dequant_i8(const Mat & m, int8_t * w8, float * row_scale, cudaStream_t s) const override {
+        if (twopass()) return false;
+        tqllm_cuda::iq4n_dequant_i8(static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux), w8, row_scale,
+                                    m.rows, m.cols, s);
+        return true;
+    }
+    bool has_dequant_i8_cm() const override { return !twopass(); }
+    bool dequant_i8_cm(const Mat & m, const float * col_mul, int8_t * w8, float * row_scale, cudaStream_t s) const override {
+        if (twopass()) return false;
+        tqllm_cuda::iq4n_dequant_i8(static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux), w8, row_scale,
+                                    m.rows, m.cols, s, col_mul);
+        return true;
+    }
 };
 
 // IQ4L (engine id 1009): IQ4_NL in natural nibble order (16 B per 32 weights) + one FP16 scale per 32 weights (aux).
 struct Iq4l final : WeightFormat {
-    int max_exact_cols() const override { return 32; }
+    int max_exact_cols() const override { return 64; }
     int u4h_id() const override { return 14; }
     bool has_expert_matvec() const override { return true; }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
@@ -426,9 +446,9 @@ struct Iq4l final : WeightFormat {
 };
 // NVF4 (engine id 1018, u4h FMT 16): NVFP4 E2M1 nibbles in IQ4L's 32-weight blocks (16 B, low nibble = even weight); aux per
 // row: the cols / 16 E4M3 group scales, then the row's F32 global scale (NVIDIA's bytes: 4.5 bits per weight with the codes).
-// Experts only (no dense dequant).
+// Experts and dense matrices (prefill through dequant_h).
 struct Nvf4 final : WeightFormat {
-    int max_exact_cols() const override { return 32; }
+    int max_exact_cols() const override { return 64; }
     int u4h_id() const override { return 16; }
     bool has_expert_matvec() const override { return true; }
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
@@ -466,8 +486,13 @@ struct Nvf4 final : WeightFormat {
     void matvec_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const override {
         tqllm_cuda::u4h_family_matvec_f32(16, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s);
     }
-    void dequant_h(const Mat &, __half *, cudaStream_t) const override {
-        throw std::runtime_error("NVF4: no dense dequant (expert weights run on the u4h kernels)");
+    // dense NVF4 matrices (modelopt shared expert, LM head): prefill through dequant + cuBLAS
+    void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
+        tqllm_cuda::nvf4_dequant_h(static_cast<const uint8_t *>(m.p), m.aux, out, 0, m.rows, m.cols, s);
+    }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        tqllm_cuda::nvf4_dequant_h(static_cast<const uint8_t *>(m.p), m.aux, out, row0, nrows, m.cols, s);
+        return true;
     }
 };
 // NVFP4G (GGUF 323) loader -> NVF4: per 128 weights F32 global, 8 E4M3 group scales, 64 bytes of codes. The codes go as they are
@@ -589,7 +614,7 @@ struct IQ4_XS final : WeightFormat {
 // K3 (engine id 1004): native Q3_K, 3-bit planes (12 B per 32 weights) + per 256 weights a 20-byte record (16 int8
 // scales, FP16 d): 3.6 bpw on the device. Matvec / dequant: the u4h kernels with FMT 2.
 struct K3 final : WeightFormat {
-    int max_exact_cols() const override { return 32; }
+    int max_exact_cols() const override { return 64; }
     const char * name() const override { return "K3"; }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                      const int * counts, const int * groups, int capacity, int experts,
@@ -602,6 +627,18 @@ struct K3 final : WeightFormat {
                        const int * ids, int n, int topk, bool per_expert_input,
                        cudaStream_t stream) const override {
         expert_matvec_u4h(2, m, x, y, rows, ids, n, topk, per_expert_input, stream);
+    }
+    // verify blocks (GLM-5.3-Flash Q3_K experts): one read of an expert for every row routed to it, per row the same
+    // k split and reduction as expert_matvec (test-expert-dedup)
+    bool has_expert_dedup() const override { return true; }
+    void expert_matvec_dedup(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * dmap, int groups, cudaStream_t s) const override {
+        tqllm_cuda::k_expert_matvec_dedup(2, static_cast<const uint8_t *>(m.p), m.aux, x, y, rows, m.cols, dmap, groups, s);
+    }
+    void expert_matvec_dedup2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows,
+                              const int * dmap, int groups, cudaStream_t s) const override {
+        if (a.cols != b.cols) throw std::runtime_error("K3: paired dedup experts need equal columns");
+        tqllm_cuda::k_expert_matvec_dedup2(2, static_cast<const uint8_t *>(a.p), a.aux, static_cast<const uint8_t *>(b.p), b.aux, x, ya, yb,
+                                           rows, a.cols, dmap, groups, s);
     }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
         return gemm_ld(m, x, y, n, m.rows, s);
@@ -815,7 +852,7 @@ struct Q4_K final : WeightFormat {
 // K6 (engine id 1011): native Q6_K. Per 32 weights 16 nibble bytes in K4 order + 2 words of 2-bit highs; aux = per 256
 // weights the 20-byte K3 record (16 int8 scales, FP16 d); value d * scale * (code - 32).
 struct K6 final : WeightFormat {
-    int max_exact_cols() const override { return 32; }
+    int max_exact_cols() const override { return 64; }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                      const int * counts, const int * groups, int capacity, int experts,
                      int topk, bool per_expert_input, cudaStream_t stream) const override {
@@ -910,7 +947,7 @@ struct Q6_K final : WeightFormat {
 // K5 (engine id 1010): native Q5_K. Per 32 weights 16 nibble bytes in K4 order + one word of high code bits; aux = the
 // 16-byte Q5_K header (d, dmin, scales) per 256 weights per row.
 struct K5 final : WeightFormat {
-    int max_exact_cols() const override { return 32; }
+    int max_exact_cols() const override { return 64; }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                      const int * counts, const int * groups, int capacity, int experts,
                      int topk, bool per_expert_input, cudaStream_t stream) const override {
@@ -961,6 +998,44 @@ struct K5 final : WeightFormat {
                                  m.cols, s);
     }
 };
+
+// K6 / K5 stored as 16-row x 4-block tiles (tile_dense): the base format's kernels with tiled loads, same bits
+struct DenseTiled final : WeightFormat {
+    int id; const char * nm; const WeightFormat * base;
+    DenseTiled(int i, const char * n, const WeightFormat * b) : id(i), nm(n), base(b) {}
+    const char * name() const override { return nm; }
+    Basis basis() const override { return Basis::Plain; }
+    int max_matvec_cols() const override { return base->max_matvec_cols(); }
+    int max_exact_cols() const override { return base->max_exact_cols(); }
+    int max_batch_cols() const override { return base->max_batch_cols(); }
+    int fused_gemm_cols() const override { return base->fused_gemm_cols(); }
+    Mat load(const std::vector<char> &, int, int, const Upload &, cudaStream_t) const override {
+        throw std::runtime_error(std::string(nm) + " is produced by tile_dense");
+    }
+    void matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
+        tqllm_cuda::u4h_dense_tiled_matvec_bf16(id, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s);
+    }
+    bool has_matvec_ld() const override { return true; }
+    bool matvec_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
+        tqllm_cuda::u4h_dense_tiled_matvec_bf16(id, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, ldy);
+        return true;
+    }
+    void matvec_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const override {
+        tqllm_cuda::u4h_dense_tiled_matvec_f32(id, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s);
+    }
+    void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
+        tqllm_cuda::u4h_dense_tiled_dequant_h(id, static_cast<const uint8_t *>(m.p), m.aux, out, m.rows, m.cols, s);
+    }
+    bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override { return gemm_ld(m, x, y, n, m.rows, s); }
+    bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
+        tqllm_cuda::u4h_dense_tiled_gemm(id, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, ldy);
+        return true;
+    }
+    bool gemm_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const override {
+        if (m.cols % 64) return false;
+        return tqllm_cuda::u4h_dense_tiled_gemm_f32(id, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, m.rows);
+    }
+};
 // Q5_K (GGUF 13) loader -> K5: block d, dmin, scales[12], qh[32], qs[128]; element e: nibble of qs[(e / 64) * 32 + e % 32]
 // (high nibble for the second 32), high bit qh[e % 32] >> (e / 32).
 struct Q5_K final : WeightFormat {
@@ -1000,14 +1075,27 @@ struct Q5_K final : WeightFormat {
 // UD low-bit types (engine ids 1012..1016, kernel fmt 8..12) on the u4h kernel: per 32 weights the GGUF block's code
 // bytes, per row and 256 weights a record of its scalars (src/formats/weight/quant_kernels.cuh, udq_*).
 struct Udq final : WeightFormat {
-    int max_exact_cols() const override { return 32; }
+    int max_exact_cols() const override { return 64; }
     int u4h_id() const override { return fmt == 10 ? 10 : -1; }
+    int expert_kernel_id() const override { return fmt; }  // expert_matvec / expert_gemm below run fmt
     int gemm_f32_id() const override { return fmt; }
     bool has_expert_matvec() const override { return true; }  // every UD format (grouped kernels cover u4h fmt 0..15)
     void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                        const int * ids, int n, int topk, bool per_expert_input, cudaStream_t stream) const override {
         tqllm_cuda::k_expert_matvec(fmt, static_cast<const uint8_t *>(m.p), m.aux, x, y,
                                   rows, m.cols, ids, n, topk, per_expert_input, stream);
+    }
+    // IQ2_XXS / IQ2_XS / IQ2_S, Q2_K: the dedup kernels (one read of an expert's weights for all verify rows that route to
+    // it); per row the same k split, MMA order and warp reduction as the per-assignment kernel, so the same output bits
+    bool has_expert_dedup() const override { return (fmt >= 8 && fmt <= 10) || fmt == 12; }
+    void expert_matvec_dedup(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows, const int * dmap, int groups, cudaStream_t s) const override {
+        tqllm_cuda::k_expert_matvec_dedup(fmt, static_cast<const uint8_t *>(m.p), m.aux, x, y, rows, m.cols, dmap, groups, s);
+    }
+    void expert_matvec_dedup2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows,
+                              const int * dmap, int groups, cudaStream_t s) const override {
+        if (a.cols != b.cols) throw std::runtime_error(std::string(nm) + ": paired dedup experts need equal columns");
+        tqllm_cuda::k_expert_matvec_dedup2(fmt, static_cast<const uint8_t *>(a.p), a.aux, static_cast<const uint8_t *>(b.p), b.aux, x, ya, yb,
+                                           rows, a.cols, dmap, groups, s);
     }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                      const int * counts, const int * groups, int capacity, int experts,
@@ -1189,6 +1277,21 @@ bool WeightFormat::expert_gemm_i8(const Mat & m, const int8_t * xq, const float 
     if (id != 1 && id != 4 && id != 5 && id != 6 && id != 7 && id != 10 && id != 13 && id != 14) return false;
     tqllm_cuda::k_expert_gemm_i8(id, static_cast<const uint8_t *>(m.p), m.aux, xq, xs, xsum, y, rows, m.cols, counts, groups,
                                  capacity, experts, topk, per_expert_input, stream, mode);
+    return true;
+}
+}  // namespace tqllm
+
+namespace tqllm {
+bool tile_dense(Mat & m, cudaStream_t s) {
+    using formats::DenseTiled;
+    static const DenseTiled k6t(7, "K6T", weight_format(formats::ID_K6)), k5t(6, "K5T", weight_format(formats::ID_K5));
+    const DenseTiled * t = m.fmt == k6t.base ? &k6t : m.fmt == k5t.base ? &k5t : nullptr;
+    if (!t || !m.p || m.rows % 16 || m.cols % 128) return false;
+    tqllm_cuda::u4h_dense_tile(const_cast<void *>(m.p), t->id, m.rows, m.cols, s);
+    tqllm_cuda::u4h_dense_tiled_tune(t->id, static_cast<const uint8_t *>(m.p), m.aux, m.rows, m.cols, s);
+    // the tiles are in place before any other stream (a captured decode graph) reads the matrix
+    if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) throw std::runtime_error(std::string("tile_dense: ") + cudaGetErrorString(e));
+    m.fmt = t;
     return true;
 }
 }  // namespace tqllm

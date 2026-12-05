@@ -1,3 +1,4 @@
+#include "zero_copy_guard.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -7,11 +8,13 @@
 #include <map>
 #include <cstdlib>
 #include "quant_kernels.cuh"
+#include "common.cuh"
 
 #include <cuda_fp16.h>
 
 #include <cmath>
 #include <climits>
+#include <vector>
 #include <math_constants.h>
 #include <stdexcept>
 #include <type_traits>
@@ -48,8 +51,21 @@ __device__ __forceinline__ float wht32(float v, int lane) {
 
 #include "quant_u4h.inc"
 
+#include "quant_u4h_dedup.inc"
+
 #include "quant_misc.inc"
 
+// one thread per 32-weight block of one expert: the block moves to its tile_expert_rows position
+__global__ void tile_rows_k(const char * src, char * dst, int rows, int nb, int bpb, int count, size_t stride) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x, per = int64_t(rows) * nb;
+    if (i >= per * count) return;
+    const int64_t e = i / per, j = i % per;
+    const int r = int(j / nb), s = int(j % nb);
+    const int64_t to = (((int64_t(r >> 4) * (nb >> 2) + (s >> 2)) * 16 + (r & 15)) * 4 + (s & 3)) * bpb;
+    const char * a = src + size_t(e) * stride + j * bpb;
+    char * b = dst + size_t(e) * stride + to;
+    for (int q = 0; q < bpb; ++q) b[q] = a[q];
+}
 } // namespace
 
 namespace tqllm_cuda {
@@ -102,6 +118,37 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
 }
 
 
+// row tiles per CTA of the dedup launches, per u4h format: [0] the paired gate / up launch (default 1), [1] the single
+// launch (default 2). Per row the k split, MMA order and 8-warp reduction do not depend on MT: the same bits.
+static int g_dedup_mt[32][2] = {};
+static int dedup_mt(int fmt, bool paired) {
+    const int v = fmt >= 0 && fmt < 32 ? g_dedup_mt[fmt][paired ? 0 : 1] : 0;
+    return v > 0 ? v : paired ? 1 : 2;
+}
+void set_dedup_mt(int fmt, int paired_mt, int single_mt) {
+    if (fmt < 0 || fmt >= 32) return;
+    if ((paired_mt && paired_mt != 1 && paired_mt != 2) || (single_mt && single_mt != 1 && single_mt != 2 && single_mt != 4))
+        throw std::invalid_argument("set_dedup_mt: paired 1 / 2, single 1 / 2 / 4 (0: default)");
+    g_dedup_mt[fmt][0] = paired_mt, g_dedup_mt[fmt][1] = single_mt;
+}
+
+// the decode dedup kernel of quant_u4h_dedup.inc (IQ3_XXS, IQ2_S; the same bits as u4h_matvec_k) for tiled expert banks
+// (the layout it was measured on: untiled IQ3_XXS ran 4-10 % slower): on unless calibrate_dedup_pf timed it slower on this GPU
+// or set_dedup_fast turned it off
+static bool g_tiled_experts = false;  // host copy of c_tiled_experts
+static bool g_dedup_fast_off[32] = {};
+void set_dedup_fast(int fmt, bool on) { if (fmt >= 0 && fmt < 32) g_dedup_fast_off[fmt] = !on; }
+bool dedup_fast_enabled(int fmt) { return fmt >= 0 && fmt < 32 && dedup_fast_fmt(fmt) && !g_dedup_fast_off[fmt]; }
+static bool dedup_fast_launch(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
+                              __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t stream) {
+    if (!g_tiled_experts || !dedup_fast_enabled(fmt) || rows % (16 * dedup_fast_mt(fmt)) || cols % 256) return false;
+    const dim3 grid(unsigned(rows / (16 * dedup_fast_mt(fmt))), unsigned(std::min(groups, kDedupGridGroups)), wb ? 2u : 1u);
+    const auto * sa = static_cast<const __half2 *>(auxa), * sb = static_cast<const __half2 *>(auxb);
+    if (fmt == 5) u4h_dedup_k<5, dedup_fast_mt(5)><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, dmap, groups, wb, sb, yb);
+    else u4h_dedup_k<10, dedup_fast_mt(10)><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, dmap, groups, wb, sb, yb);
+    return true;
+}
+
 void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const __half * x, __nv_bfloat16 * y,
                            int rows, int cols, const int * dmap, int groups, cudaStream_t stream) {
     if (!w || !aux || !x || !y || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
@@ -109,17 +156,25 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
     // Two 16-row tiles per block (MT 2: per row the same k split and MMA order, bit-identical; GB10 down IQ4_NL 100
     // groups 371 -> 330 us, the paired gate / up launch below stays at MT 1: IQ3_XXS 572 -> 611 us with MT 2)
     // groups beyond the grid are walked by its blocks (a device-built map is padded with slot -1 after its groups)
-    const dim3 grid(unsigned((rows + 31) / 32), unsigned(std::min(groups, kDedupGridGroups)));
+    // row tiles per block: dedup_mt (per format, default 2)
+    if (dedup_fast_launch(fmt, w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, dmap, groups, stream)) return;
+    const int mt = dedup_mt(fmt, false);
+    const dim3 grid(unsigned((rows + 16 * mt - 1) / (16 * mt)), unsigned(std::min(groups, kDedupGridGroups)));
     const auto * sc = static_cast<const __half2 *>(aux);
-#define TQ_DEDUP(F) u4h_matvec_k<tqllm_cuda::kDedupCols, __nv_bfloat16, 2, F, 0, true><<<grid, 256, 0, stream>>>(w, sc, x, y, rows, cols, 0, nullptr, 0, dmap, 1, false, nullptr, nullptr, nullptr, groups)
+#define TQ_DEDUP_MT(F, M) u4h_matvec_k<tqllm_cuda::kDedupCols, __nv_bfloat16, M, F, 0, true><<<grid, 256, 0, stream>>>(w, sc, x, y, rows, cols, 0, nullptr, 0, dmap, 1, false, nullptr, nullptr, nullptr, groups)
+#define TQ_DEDUP(F) (mt == 4 ? TQ_DEDUP_MT(F, 4) : mt == 1 ? TQ_DEDUP_MT(F, 1) : TQ_DEDUP_MT(F, 2))
     switch (fmt) {
         case 0: TQ_DEDUP(0); break;
         case 1: TQ_DEDUP(1); break;
+        case 2: TQ_DEDUP(2); break;
         case 4: TQ_DEDUP(4); break;
         case 5: TQ_DEDUP(5); break;
         case 6: TQ_DEDUP(6); break;
         case 7: TQ_DEDUP(7); break;
+        case 8: TQ_DEDUP(8); break;
+        case 9: TQ_DEDUP(9); break;
         case 10: TQ_DEDUP(10); break;
+        case 12: TQ_DEDUP(12); break;
         case 13: TQ_DEDUP(13); break;
         case 14: TQ_DEDUP(14); break;
         case 15: TQ_DEDUP(15); break;
@@ -127,9 +182,10 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
         default: throw std::invalid_argument("k_expert_matvec_dedup: unsupported format");
     }
 #undef TQ_DEDUP
+#undef TQ_DEDUP_MT
 }
 
-void set_tiled_experts(bool on) { const int v = on ? 1 : 0; cudaMemcpyToSymbol(c_tiled_experts, &v, sizeof v); }
+void set_tiled_experts(bool on) { const int v = on ? 1 : 0; g_tiled_experts = on; cudaMemcpyToSymbol(c_tiled_experts, &v, sizeof v); }
 int tiled_block_bytes(int fmt) { return tiled_bpb(fmt); }
 void tile_expert_rows(const char * src, char * dst, int rows, int k, int bpb) {
     const int nb = k / 32;
@@ -138,6 +194,17 @@ void tile_expert_rows(const char * src, char * dst, int rows, int k, int bpb) {
             const int64_t to = (((int64_t(r >> 4) * (nb >> 2) + (s >> 2)) * 16 + (r & 15)) * 4 + (s & 3)) * bpb;
             std::memcpy(dst + to, src + (int64_t(r) * nb + s) * bpb, size_t(bpb));
         }
+}
+void tile_expert_rows_device(char * p, int count, int rows, int k, int bpb, cudaStream_t s) {
+    if (!p || count <= 0 || rows % 16 || (k / 32) % 4 || bpb <= 0) throw std::invalid_argument("tile_expert_rows_device: invalid shape");
+    const int nb = k / 32;
+    const size_t stride = size_t(rows) * nb * size_t(bpb);
+    void * tmp = nullptr;
+    if (cudaMallocAsync(&tmp, stride * size_t(count), s) != cudaSuccess) throw std::runtime_error("tile_expert_rows_device: out of memory");
+    cudaMemcpyAsync(tmp, p, stride * size_t(count), cudaMemcpyDeviceToDevice, s);
+    const int64_t n = int64_t(rows) * nb * count;
+    tile_rows_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(static_cast<const char *>(tmp), p, rows, nb, bpb, count, stride);
+    cudaFreeAsync(tmp, s);
 }
 // gate and up in one launch (grid z = 2): same blocks, same per-row math as two k_expert_matvec_dedup calls
 void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
@@ -170,24 +237,27 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
 #undef TQ_PAIR
 }
 
-void k_expert_matvec_dedup2(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
-                            __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t stream) {
-    if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
-        throw std::invalid_argument("k_expert_matvec_dedup2: invalid shape");
-    const dim3 grid(unsigned((rows + 15) / 16), unsigned(std::min(groups, kDedupGridGroups)), 2u);
+// paired dedup launch with the prefetching variant on or off (both bit-identical, test-expert-dedup)
+static void dedup2_launch(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
+                          __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, bool pf, cudaStream_t stream) {
+    if (!pf && dedup_fast_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, stream)) return;
+    const int mt = pf ? 1 : dedup_mt(fmt, true);  // the prefetching variant is MT 1 only
+    const dim3 grid(unsigned((rows + 16 * mt - 1) / (16 * mt)), unsigned(std::min(groups, kDedupGridGroups)), 2u);
     const auto * sa = static_cast<const __half2 *>(auxa); const auto * sb = static_cast<const __half2 *>(auxb);
-// 160+ groups (np 4+ verify blocks): the prefetching variant (GB10, 99 groups: -2..-6 %; 30 groups: +6..+9 %, so not
-// below), bit-identical (test-expert-dedup, 1,200 assignments)
-#define TQ_DEDUP2(F) (groups >= 160 ? u4h_matvec_k<tqllm_cuda::kDedupCols, __nv_bfloat16, 1, F, 1, true><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 0, nullptr, 0, dmap, 1, false, wb, sb, yb, groups) \
-                                    : u4h_matvec_k<tqllm_cuda::kDedupCols, __nv_bfloat16, 1, F, 0, true><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 0, nullptr, 0, dmap, 1, false, wb, sb, yb, groups))
+#define TQ_DEDUP2(F) (mt == 2 ? u4h_matvec_k<tqllm_cuda::kDedupCols, __nv_bfloat16, 2, F, 0, true><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 0, nullptr, 0, dmap, 1, false, wb, sb, yb, groups) : pf ? u4h_matvec_k<tqllm_cuda::kDedupCols, __nv_bfloat16, 1, F, 1, true><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 0, nullptr, 0, dmap, 1, false, wb, sb, yb, groups) \
+                         : u4h_matvec_k<tqllm_cuda::kDedupCols, __nv_bfloat16, 1, F, 0, true><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, 0, nullptr, 0, dmap, 1, false, wb, sb, yb, groups))
     switch (fmt) {
         case 0: TQ_DEDUP2(0); break;
         case 1: TQ_DEDUP2(1); break;
+        case 2: TQ_DEDUP2(2); break;
         case 4: TQ_DEDUP2(4); break;
         case 5: TQ_DEDUP2(5); break;
         case 6: TQ_DEDUP2(6); break;
         case 7: TQ_DEDUP2(7); break;
+        case 8: TQ_DEDUP2(8); break;
+        case 9: TQ_DEDUP2(9); break;
         case 10: TQ_DEDUP2(10); break;
+        case 12: TQ_DEDUP2(12); break;
         case 13: TQ_DEDUP2(13); break;
         case 14: TQ_DEDUP2(14); break;
         case 15: TQ_DEDUP2(15); break;
@@ -195,6 +265,96 @@ void k_expert_matvec_dedup2(int fmt, const uint8_t * wa, const void * auxa, cons
         default: throw std::invalid_argument("k_expert_matvec_dedup2: unsupported format");
     }
 #undef TQ_DEDUP2
+}
+
+// group count from which the paired launch takes the prefetching variant, per u4h format: measured at start-up on the
+// real banks (calibrate_dedup_pf); 160 until then (GB10 IQ formats, untiled: 99 groups -2..-6 %, 30 groups +6..+9 %)
+static int g_dedup_pf_min[32] = {};
+static int dedup_pf_min(int fmt) { const int v = fmt >= 0 && fmt < 32 ? g_dedup_pf_min[fmt] : 0; return v > 0 ? v : 160; }
+void set_dedup_pf_min(int fmt, int groups) { if (fmt >= 0 && fmt < 32) g_dedup_pf_min[fmt] = groups; }
+int dedup_pf_threshold(int fmt) { return dedup_pf_min(fmt); }
+
+void k_expert_matvec_dedup2(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
+                            __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t stream) {
+    if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
+        throw std::invalid_argument("k_expert_matvec_dedup2: invalid shape");
+    dedup2_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, groups >= dedup_pf_min(fmt), stream);
+}
+
+int calibrate_dedup_pf(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, int rows, int cols,
+                       int slots, cudaStream_t stream) {
+    if (fmt < 0 || fmt >= 32 || !wa || !wb || rows <= 0 || cols <= 0 || slots < 16) return dedup_pf_min(fmt);
+    constexpr int C = 2, ntok = 8;  // 2 columns per expert (a 4-8 stream verify block), 8 input rows
+    std::vector<int> counts;
+    for (int g : {16, 32, 48, 64, 96, 128, 160, 192, 256, 320, 384}) if (g <= slots) counts.push_back(g);
+    const int gmax = counts.back(), R = 4;  // R disjoint-ish expert sets per count, rotated so the weights come from DRAM
+    __half * x = nullptr; __nv_bfloat16 * ya = nullptr, * yb = nullptr; int * dm = nullptr; cudaEvent_t e0 = nullptr, e1 = nullptr;
+    const size_t yrows = size_t(gmax) * C;
+    bool ok = cudaMalloc(&x, size_t(ntok) * cols * 2) == cudaSuccess && cudaMalloc(&ya, yrows * rows * 2) == cudaSuccess &&
+              cudaMalloc(&yb, yrows * rows * 2) == cudaSuccess && cudaMalloc(&dm, size_t(R) * gmax * kDedupStride * 4) == cudaSuccess &&
+              cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess;
+    int found = 0;
+    if (ok) {
+        cudaMemsetAsync(x, 0, size_t(ntok) * cols * 2, stream);
+        // first the decode dedup kernel against u4h_matvec_k at a decode count (32 groups), 7 interleaved rounds, median: it
+        // stays on only if at least 2 % faster here; the prefetch threshold below is then timed against the kernel kept
+        if (dedup_fast_enabled(fmt) && slots >= 32) {
+            std::vector<int> map(size_t(R) * 32 * kDedupStride, -1);
+            for (int r = 0; r < R; ++r)
+                for (int g = 0; g < 32; ++g) {
+                    int * e = map.data() + (size_t(r) * 32 + g) * kDedupStride;
+                    e[0] = int((int64_t(r) * 32 + g) * 37 % slots); e[1] = C;
+                    for (int c = 0; c < C; ++c) { e[2 + c] = (g + c) % ntok; e[2 + kDedupCols + c] = g * C + c; }
+                }
+            cudaMemcpyAsync(dm, map.data(), map.size() * 4, cudaMemcpyHostToDevice, stream);
+            std::vector<float> t[2];
+            for (int round = 0; round < 7; ++round)
+                for (int v = 0; v < 2; ++v) {
+                    set_dedup_fast(fmt, v == 1);
+                    auto run = [&](int i) { dedup2_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dm + size_t(i % R) * 32 * kDedupStride, 32, false, stream); };
+                    for (int i = 0; i < 4; ++i) run(i);
+                    cudaEventRecord(e0, stream);
+                    for (int i = 0; i < 12; ++i) run(i);
+                    cudaEventRecord(e1, stream); cudaEventSynchronize(e1);
+                    float ms = 0; cudaEventElapsedTime(&ms, e0, e1); t[v].push_back(ms);
+                }
+            for (auto & v : t) std::sort(v.begin(), v.end());
+            set_dedup_fast(fmt, t[1][3] < 0.98f * t[0][3]);
+        }
+        std::vector<float> t_pf(counts.size()), t_np(counts.size());
+        for (size_t ci = 0; ci < counts.size(); ++ci) {
+            const int G = counts[ci];
+            std::vector<int> map(size_t(R) * G * kDedupStride, -1);
+            for (int r = 0; r < R; ++r)
+                for (int g = 0; g < G; ++g) {
+                    int * e = map.data() + (size_t(r) * G + g) * kDedupStride;
+                    e[0] = int((int64_t(r) * G + g) * 37 % slots); e[1] = C;
+                    for (int c = 0; c < C; ++c) { e[2 + c] = (g + c) % ntok; e[2 + kDedupCols + c] = g * C + c; }
+                }
+            cudaMemcpyAsync(dm, map.data(), map.size() * 4, cudaMemcpyHostToDevice, stream);
+            for (int v = 0; v < 2; ++v) {
+                const bool pf = v == 1;
+                auto run = [&](int i) { dedup2_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dm + size_t(i % R) * G * kDedupStride, G, pf, stream); };
+                for (int i = 0; i < 4; ++i) run(i);
+                cudaEventRecord(e0, stream);
+                for (int i = 0; i < 12; ++i) run(i);
+                cudaEventRecord(e1, stream); cudaEventSynchronize(e1);
+                float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+                (pf ? t_pf : t_np)[ci] = ms;
+            }
+        }
+        // the smallest count from which the prefetching variant is faster at every larger measured count
+        found = INT32_MAX;
+        for (size_t ci = counts.size(); ci-- > 0;) {
+            if (t_pf[ci] < 0.98f * t_np[ci]) found = counts[ci]; else break;
+        }
+        ok = cudaGetLastError() == cudaSuccess;
+    }
+    cudaFree(x); cudaFree(ya); cudaFree(yb); cudaFree(dm);
+    if (e0) cudaEventDestroy(e0); if (e1) cudaEventDestroy(e1);
+    if (!ok) { cudaGetLastError(); return dedup_pf_min(fmt); }
+    set_dedup_pf_min(fmt, found);
+    return found;
 }
 
 void k_expert_gemm(int fmt, const uint8_t * w, const void * aux, const __half * x,
@@ -488,7 +648,7 @@ void q6k_row(const void * w, int row, __nv_bfloat16 * y, int k, cudaStream_t s) 
 // One thread per element of one IQ3_S row (raw GGUF layout: 110 bytes per 256 weights).
 // Block: d(FP16,0:2) | qs[64](2:66) | qh[8](66:74) | signs[32](74:106) | scales[4](106:110).
 // Decode mirrors the proven iq3_dequant_h_k path: value = db * (iq3_code(grid, signs) - 16),
-// db = d * (1 + 2 * scale_nibble).  Dual-mode: dtok==nullptr → single row; else multi-token.
+// db = d * (1 + 2 * scale_nibble).  Dual-mode: dtok==nullptr -> single row; else multi-token.
 __global__ void iq3s_row_k(const uint8_t * w, int row, __nv_bfloat16 * y, int k, const uint32_t * dtok = nullptr) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= k) return;
@@ -504,7 +664,7 @@ __global__ void iq3s_row_k(const uint8_t * w, int row, __nv_bfloat16 * y, int k,
     const uint32_t qs_byte = blk[2 + ib * 8 + wi];
     const uint32_t qh_bit  = (blk[66 + ib] >> wi) & 1u;
     // signs word assembled from bytes: raw GGUF blocks are 110-byte-strided, so blk+74+4*ib is
-    // NOT 4-byte aligned — a uint32_t load here would fault. Byte loads are always safe.
+    // NOT 4-byte aligned - a uint32_t load here would fault. Byte loads are always safe.
     const uint32_t sg = uint32_t(blk[74 + ib * 4]) | (uint32_t(blk[75 + ib * 4]) << 8) |
                         (uint32_t(blk[76 + ib * 4]) << 16) | (uint32_t(blk[77 + ib * 4]) << 24);
     const uint32_t sc_nib  = (blk[106 + ib / 2] >> (4 * (ib % 2))) & 0xFu;
@@ -693,6 +853,8 @@ __global__ void embed_multi_bf16_k(const __nv_bfloat16 * w, const uint32_t * dto
     const int n = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < k) y[int64_t(n) * k + i] = w[int64_t(dtok[n]) * k + i];
 }
+constexpr int kEmbedGridY = 65535;
+
 __global__ void embed_multi_q8_0_k(const uint8_t * w, const uint32_t * dtok, __nv_bfloat16 * y, int k) {
     const int n = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= k) return;
@@ -739,11 +901,13 @@ __global__ void embed_multi_q3k_k(const uint8_t * w, const uint32_t * dtok, __nv
     y[int64_t(n) * k + i] = __float2bfloat16_rn(d * float(sc) * float(q));
 }
 void embed_multi_q3k(const void * w, const uint32_t * dtok, int n, __nv_bfloat16 * y, int k, cudaStream_t s) {
-    embed_multi_q3k_k<<<dim3((k + 255) / 256, n), 256, 0, s>>>(static_cast<const uint8_t *>(w), dtok, y, k);
+    for (int t0 = 0; t0 < n; t0 += kEmbedGridY)  // grid y = token, at most 65,535 per launch
+        embed_multi_q3k_k<<<dim3((k + 255) / 256, std::min(kEmbedGridY, n - t0)), 256, 0, s>>>(static_cast<const uint8_t *>(w), dtok + t0, y + int64_t(t0) * k, k);
 }
 
 void embed_multi_q4k(const void * w, const uint32_t * dtok, int n, __nv_bfloat16 * y, int k, cudaStream_t s) {
-    embed_multi_q4k_k<<<dim3((k + 255) / 256, n), 256, 0, s>>>(static_cast<const uint8_t *>(w), dtok, y, k);
+    for (int t0 = 0; t0 < n; t0 += kEmbedGridY)  // grid y = token, at most 65,535 per launch
+        embed_multi_q4k_k<<<dim3((k + 255) / 256, std::min(kEmbedGridY, n - t0)), 256, 0, s>>>(static_cast<const uint8_t *>(w), dtok + t0, y + int64_t(t0) * k, k);
 }
 
 // Q5_K rows (176-byte blocks: d, dmin, scales[12], qh[32], qs[128]) as in q5k_to_i8_k / src/formats/weight/dequant.cpp q5k:
@@ -770,7 +934,8 @@ __global__ void embed_multi_q5k_k(const uint8_t * w, const uint32_t * dtok, __nv
     y[int64_t(n) * k + i] = __float2bfloat16_rn(d * float(s) * float(c) - dmin * float(m));
 }
 void embed_multi_q5k(const void * w, const uint32_t * dtok, int n, __nv_bfloat16 * y, int k, cudaStream_t s) {
-    embed_multi_q5k_k<<<dim3((k + 255) / 256, n), 256, 0, s>>>(static_cast<const uint8_t *>(w), dtok, y, k);
+    for (int t0 = 0; t0 < n; t0 += kEmbedGridY)  // grid y = token, at most 65,535 per launch
+        embed_multi_q5k_k<<<dim3((k + 255) / 256, std::min(kEmbedGridY, n - t0)), 256, 0, s>>>(static_cast<const uint8_t *>(w), dtok + t0, y + int64_t(t0) * k, k);
 }
 
 void norm_h(const __nv_bfloat16 * x, const float * w, const float * partial, float eps, __half * xh, int k, int ncols,
@@ -832,15 +997,16 @@ void udq_dequant_h(int fmt, const uint8_t * w, const uint8_t * rec, __half * out
     }
 }
 // k6: per 32 weights 16 nibble bytes (k4 order) + 2 words of 2-bit highs; 20-byte record (16 int8 scales, d) per 256
-__global__ void k6_dequant_h_k(const uint8_t * w6, const uint8_t * kr, __half * out, int64_t ngroups, int k) {
+__global__ void k6_dequant_h_k(const uint8_t * w6, const uint8_t * kr, __half * out, int64_t ngroups, int k, bool tiled = false) {
     const int64_t g = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (g >= ngroups) return;
     const int64_t blk = g / 2;
     const int h = int(g % 2);
-    const uint8_t * b = w6 + blk * 24 + h * 8;
-    const uint32_t hi = *reinterpret_cast<const uint32_t *>(w6 + blk * 24 + 16 + 4 * h);
     const int64_t row = blk / (k / 32);
     const int sblk = int(blk % (k / 32));
+    const int64_t at = u4h_block_off(int(row), sblk, k / 32, 24, tiled);
+    const uint8_t * b = w6 + at + h * 8;
+    const uint32_t hi = *reinterpret_cast<const uint32_t *>(w6 + at + 16 + 4 * h);
     const uint8_t * rc = kr + (row * (k / 256) + sblk / 8) * 20;
     const float f = __half2float(*reinterpret_cast<const __half *>(rc + 16)) * float(int8_t(rc[(sblk % 8) * 2 + h]));
     const __half sc = __float2half_rn(f), mn = __float2half_rn(-32.f * f);
@@ -859,15 +1025,16 @@ void k6_dequant_h(const uint8_t * w6, const uint8_t * kr, __half * out, int rows
     k6_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w6, kr, out, ng, k);
 }
 // k5: per 32 weights 16 nibble bytes (k4 order) + the 32 high bits; one thread per 16-weight group
-__global__ void k5_dequant_h_k(const uint8_t * w5, const uint8_t * kh, __half * out, int64_t ngroups, int k) {
+__global__ void k5_dequant_h_k(const uint8_t * w5, const uint8_t * kh, __half * out, int64_t ngroups, int k, bool tiled = false) {
     const int64_t g = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (g >= ngroups) return;
     const int64_t blk = g / 2;
     const int h = int(g % 2);
-    const uint8_t * b = w5 + blk * 20 + h * 8;
-    const uint32_t hi = *reinterpret_cast<const uint32_t *>(w5 + blk * 20 + 16) >> (16 * h);
     const int64_t row = blk / (k / 32);
     const int sblk = int(blk % (k / 32));
+    const int64_t at = u4h_block_off(int(row), sblk, k / 32, 20, tiled);
+    const uint8_t * b = w5 + at + h * 8;
+    const uint32_t hi = *reinterpret_cast<const uint32_t *>(w5 + at + 16) >> (16 * h);
     const __half2 s = k4_sm(kh + (row * (k / 256) + sblk / 8) * 16, sblk % 8);
     __align__(16) __half v[16];
 #pragma unroll
@@ -895,10 +1062,12 @@ void u4h_dequant_h(const uint8_t * w4, const __half2 * sm, __half * out, int row
 }
 
 void embed_multi_bf16(const void * w, const uint32_t * dtok, int n, __nv_bfloat16 * y, int k, cudaStream_t s) {
-    embed_multi_bf16_k<<<dim3((k + 255) / 256, n), 256, 0, s>>>(static_cast<const __nv_bfloat16 *>(w), dtok, y, k);
+    for (int t0 = 0; t0 < n; t0 += kEmbedGridY)  // grid y = token, at most 65,535 per launch
+        embed_multi_bf16_k<<<dim3((k + 255) / 256, std::min(kEmbedGridY, n - t0)), 256, 0, s>>>(static_cast<const __nv_bfloat16 *>(w), dtok + t0, y + int64_t(t0) * k, k);
 }
 void embed_multi_q8_0(const void * w, const uint32_t * dtok, int n, __nv_bfloat16 * y, int k, cudaStream_t s) {
-    embed_multi_q8_0_k<<<dim3((k + 255) / 256, n), 256, 0, s>>>(static_cast<const uint8_t *>(w), dtok, y, k);
+    for (int t0 = 0; t0 < n; t0 += kEmbedGridY)  // grid y = token, at most 65,535 per launch
+        embed_multi_q8_0_k<<<dim3((k + 255) / 256, std::min(kEmbedGridY, n - t0)), 256, 0, s>>>(static_cast<const uint8_t *>(w), dtok + t0, y + int64_t(t0) * k, k);
 }
 
 void tq3_matvec_h_variant(const void * w, const __half * xh, __nv_bfloat16 * y, int rows, int k, int ncols, int variant,
@@ -1082,10 +1251,12 @@ __global__ void q5k_to_i8_k(const uint8_t * w, int8_t * w8, __half * sc, int64_t
     sc[gi] = sh;
 }
 void q5k_to_i8(const void * q5k, int8_t * w8, __half * sc, int rows, int k, cudaStream_t s) {
+    require_device_memory(q5k, "q5k_to_i8 source"); require_device_memory(w8, "q5k_to_i8 int8 rows"); require_device_memory(sc, "q5k_to_i8 scales");
     const int64_t ng = int64_t(rows) * k / 16;
     q5k_to_i8_k<<<int((ng + 255) / 256), 256, 0, s>>>(static_cast<const uint8_t *>(q5k), w8, sc, ng);
 }
 void q6k_to_i8(const void * q6k, int8_t * w8, __half * sc, int rows, int k, cudaStream_t s) {
+    require_device_memory(q6k, "q6k_to_i8 source"); require_device_memory(w8, "q6k_to_i8 int8 rows"); require_device_memory(sc, "q6k_to_i8 scales");
     const int64_t n = int64_t(rows) * k;
     q6k_to_i8_k<<<int((n + 255) / 256), 256, 0, s>>>(static_cast<const uint8_t *>(q6k), w8, sc, rows, k);
 }
@@ -1127,6 +1298,8 @@ __global__ void __launch_bounds__(512) i8h_rescore_argmax_k(const int8_t * w8, c
     }
 }
 
+// With the int8 head in host memory (fit, 12/16 GB cards) this is a deliberate zero-copy gather: 16 candidate rows per
+// column, ids from the device's 4-bit top-k inside captured graphs; not guarded (zero_copy_guard.hpp)
 void i8h_rescore_argmax(const int8_t * w8, const __half * sc, const __half * xh, const uint32_t * cand, int k,
                         int ncols, uint32_t * out, cudaStream_t s, float * scores) {
     if (k % 256) throw std::invalid_argument("i8h_rescore_argmax: k must be a multiple of 256");
@@ -1222,49 +1395,62 @@ static std::map<std::pair<int, int>, int> & tuned() {
     return m;
 }
 
-template <class OUT, int FMT = 0>
+template <class OUT, int FMT = 0, bool DT = false>
 static void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT * y, int rows, int k, int ncols,
                        cudaStream_t s, int mt = -1, const uint32_t * rid = nullptr, int ldy = 0) {
     if (k % 64) throw std::invalid_argument("u4h_matvec: k must be a multiple of 64");
+    // a short matrix with more than 8 columns: one CTA per (16 rows, 8 columns) instead of all column tiles in one CTA, so
+    // the grid fills the GPU (320 rows x 24 columns: 20 -> 60 CTAs on a 48-SM GB10). Same bits per column (test u4h_columns).
+    if (ncols > 8 && ncols <= 64 && (rows + 15) / 16 < 96) {
+        u4h_matvec_k<8, OUT, 1, FMT, 0, false, 1, DT><<<dim3((rows + 15) / 16, (ncols + 7) / 8), 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+        return;
+    }
     if (mt < 0 && ncols <= 8) {
-        auto & tm = tuned<FMT>();
+        auto & tm = tuned<FMT + (DT ? 64 : 0)>();
         const auto it = tm.find({rows, k * 2 + (ncols > 1 ? 1 : 0)});
         mt = it == tm.end() ? 1 : it->second;
     }
     if (ncols <= 8 && mt == 5) {  // MT 1 with prefetch
-        u4h_matvec_k<8, OUT, 1, FMT, 1><<<(rows + 15) / 16, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+        u4h_matvec_k<8, OUT, 1, FMT, 1, false, 1, DT><<<(rows + 15) / 16, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
         return;
     }
     if (ncols <= 8 && mt > 1) {
-        if (mt >= 4) u4h_matvec_k<8, OUT, 4, FMT><<<(rows + 63) / 64, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
-        else u4h_matvec_k<8, OUT, 2, FMT><<<(rows + 31) / 32, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+        if (mt >= 4) u4h_matvec_k<8, OUT, 4, FMT, 0, false, 1, DT><<<(rows + 63) / 64, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+        else u4h_matvec_k<8, OUT, 2, FMT, 0, false, 1, DT><<<(rows + 31) / 32, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
         return;
     }
     const int grid = (rows + 15) / 16;
     switch (ncols) {
-        case 1: u4h_matvec_k<1, OUT, 1, FMT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 1, rid, ldy); break;
-        case 2: u4h_matvec_k<2, OUT, 1, FMT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 2, rid, ldy); break;
-        case 3: u4h_matvec_k<3, OUT, 1, FMT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 3, rid, ldy); break;
-        case 4: u4h_matvec_k<4, OUT, 1, FMT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 4, rid, ldy); break;
-        case 5: u4h_matvec_k<5, OUT, 1, FMT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 5, rid, ldy); break;
-        case 6: u4h_matvec_k<6, OUT, 1, FMT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 6, rid, ldy); break;
-        case 7: u4h_matvec_k<7, OUT, 1, FMT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 7, rid, ldy); break;
-        case 8: u4h_matvec_k<8, OUT, 1, FMT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 8, rid, ldy); break;
+        case 1: u4h_matvec_k<1, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 1, rid, ldy); break;
+        case 2: u4h_matvec_k<2, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 2, rid, ldy); break;
+        case 3: u4h_matvec_k<3, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 3, rid, ldy); break;
+        case 4: u4h_matvec_k<4, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 4, rid, ldy); break;
+        case 5: u4h_matvec_k<5, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 5, rid, ldy); break;
+        case 6: u4h_matvec_k<6, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 6, rid, ldy); break;
+        case 7: u4h_matvec_k<7, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 7, rid, ldy); break;
+        case 8: tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_matvec_k<8, OUT, 1, FMT, 0, false, 1, DT>), 256);
+                u4h_matvec_k<8, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, 8, rid, ldy); break;
         default:
             if (ncols > 8 && ncols <= 16) {
                 // 9..16 columns: shared activation loads pay off (3090: head 248320 x 5120 MT 1 / 2 / 4 = 1478 / 1156 /
                 // 982 us, 5120 x 17408 116 / 81 / 93 us)
                 if (mt < 0) mt = rows >= 65536 ? 4 : 2;
-                if (mt >= 4) u4h_matvec_k<16, OUT, 4, FMT><<<(rows + 63) / 64, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
-                else if (mt == 2) u4h_matvec_k<16, OUT, 2, FMT><<<(rows + 31) / 32, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
-                else u4h_matvec_k<16, OUT, 1, FMT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+                if (mt >= 4) tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_matvec_k<16, OUT, 4, FMT, 0, false, 1, DT>), 256);
+                else if (mt == 2) tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_matvec_k<16, OUT, 2, FMT, 0, false, 1, DT>), 256);
+                if (mt >= 4) u4h_matvec_k<16, OUT, 4, FMT, 0, false, 1, DT><<<(rows + 63) / 64, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+                else if (mt == 2) u4h_matvec_k<16, OUT, 2, FMT, 0, false, 1, DT><<<(rows + 31) / 32, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+                else u4h_matvec_k<16, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
             }
-            else if (ncols > 16 && ncols <= 24) u4h_matvec_k<24, OUT, 1, FMT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+            else if (ncols > 16 && ncols <= 24) u4h_matvec_k<24, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
             // 25-32 columns (np 8 x 4-row blocks): two row tiles per block from 2048 rows halve the activation re-reads
             // (GB10 IQ4_XS 2560 -> 10240 133 -> 108 us, 12288 rows 164 -> 125); short matrices keep one (640 rows 12 -> 16)
-            else if (ncols > 24 && ncols <= 32 && rows >= 2048) u4h_matvec_k<32, OUT, 2, FMT><<<(rows + 31) / 32, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
-            else if (ncols > 24 && ncols <= 32) u4h_matvec_k<32, OUT, 1, FMT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
-            else throw std::invalid_argument("u4h_matvec: 1..32 columns");
+            else if (ncols > 24 && ncols <= 32 && rows >= 2048) u4h_matvec_k<32, OUT, 2, FMT, 0, false, 1, DT><<<(rows + 31) / 32, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+            else if (ncols > 24 && ncols <= 32) u4h_matvec_k<32, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+            // 33-64 columns (np 16 x 3-4 rows): two 32-column blocks per row block, side by side in the grid, so the weight rows
+            // come from DRAM once instead of once per 32-column launch
+            else if (ncols > 32 && ncols <= 64 && rows >= 2048) u4h_matvec_k<32, OUT, 2, FMT, 0, false, 2, DT><<<(rows + 31) / 32 * 2, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+            else if (ncols > 32 && ncols <= 64) u4h_matvec_k<32, OUT, 1, FMT, 0, false, 2, DT><<<grid * 2, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+            else throw std::invalid_argument("u4h_matvec: 1..64 columns");
     }
 }
 
@@ -1369,9 +1555,9 @@ void u4h_matvec_mt(const uint8_t * w4, const __half2 * sm, const __half * xh, __
     u4h_launch(w4, sm, xh, y, rows, k, ncols, s, mt);
 }
 
-template <int FMT>
+template <int FMT, bool DT = false>
 static void tune_impl(const uint8_t * w4, const __half2 * sm, int rows, int k, cudaStream_t s) {
-    if (tuned<FMT>().count({rows, k * 2}) || !tune_pointer_ok(w4)) return;
+    if (tuned<FMT + (DT ? 64 : 0)>().count({rows, k * 2}) || !tune_pointer_ok(w4)) return;
     __half * x = nullptr;
     __nv_bfloat16 * y = nullptr;
     tune_scratch(&x, size_t(8) * k * 2, &y, size_t(8) * rows * 2, "u4h_tune");
@@ -1380,13 +1566,13 @@ static void tune_impl(const uint8_t * w4, const __half2 * sm, int rows, int k, c
         int best = 1;
         float best_ms = 1e30f;
         for (int mt : {1, 2, 4, 5}) {  // 5: MT 1 with prefetch
-            for (int i = 0; i < 3; ++i) u4h_launch<__nv_bfloat16, FMT>(w4, sm, x, y, rows, k, cols, s, mt);
-            const float ms = timed_cold([&] { u4h_launch<__nv_bfloat16, FMT>(w4, sm, x, y, rows, k, cols, s, mt); }, 12, s);
+            for (int i = 0; i < 3; ++i) u4h_launch<__nv_bfloat16, FMT, DT>(w4, sm, x, y, rows, k, cols, s, mt);
+            const float ms = timed_cold([&] { u4h_launch<__nv_bfloat16, FMT, DT>(w4, sm, x, y, rows, k, cols, s, mt); }, 12, s);
             if (ms < best_ms * 0.98f) best_ms = ms, best = mt;
         }
-        tuned<FMT>()[{rows, k * 2 + (cols > 1 ? 1 : 0)}] = best;
+        tuned<FMT + (DT ? 64 : 0)>()[{rows, k * 2 + (cols > 1 ? 1 : 0)}] = best;
         if (tqllm::debug_on("tune"))
-            std::fprintf(stderr, "u4h_tune fmt %d %d x %d, %d col -> MT %d (%.1f us)\n", FMT, rows, k, cols, best, best_ms * 1000.f);
+            std::fprintf(stderr, "u4h_tune fmt %d%s %d x %d, %d col -> MT %d (%.1f us)\n", FMT, DT ? " tiled" : "", rows, k, cols, best, best_ms * 1000.f);
     }
     tune_done(x, y, "u4h_tune");
 }
@@ -1436,6 +1622,60 @@ void u4h_family_matvec_bf16(int fmt, const uint8_t * w, const void * aux, const 
     }
 }
 
+// ---- dense matrices stored as 16-row x 4-block tiles (dense_tiled_bpb: K6, K5): same kernels and bits, tiled loads ----
+int dense_tiled_block_bytes(int fmt) { return dense_tiled_bpb(fmt); }
+void u4h_dense_tile(void * w, int fmt, int rows, int k, cudaStream_t s) {
+    const int bpb = dense_tiled_bpb(fmt);
+    if (!bpb || rows % 16 || (k / 32) % 4) throw std::invalid_argument("u4h_dense_tile: format or shape without tiles");
+    tile_expert_rows_device(static_cast<char *>(w), 1, rows, k, bpb, s);
+}
+void u4h_dense_tiled_matvec_f32(int fmt, const uint8_t * w, const void * aux, const __half * xh, float * y, int rows, int k, int ncols,
+                                cudaStream_t s, int ldy) {
+    const auto * a = reinterpret_cast<const __half2 *>(aux);
+    switch (fmt) {
+        case 6: u4h_launch<float, 6, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        case 7: u4h_launch<float, 7, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        default: throw std::invalid_argument("u4h_dense_tiled_matvec: format without tiles");
+    }
+}
+void u4h_dense_tiled_matvec_bf16(int fmt, const uint8_t * w, const void * aux, const __half * xh, __nv_bfloat16 * y, int rows, int k,
+                                 int ncols, cudaStream_t s, int ldy) {
+    const auto * a = reinterpret_cast<const __half2 *>(aux);
+    switch (fmt) {
+        case 6: u4h_launch<__nv_bfloat16, 6, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        case 7: u4h_launch<__nv_bfloat16, 7, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        default: throw std::invalid_argument("u4h_dense_tiled_matvec: format without tiles");
+    }
+}
+void u4h_dense_tiled_tune(int fmt, const uint8_t * w, const void * aux, int rows, int k, cudaStream_t s) {
+    const auto * a = reinterpret_cast<const __half2 *>(aux);
+    if (fmt == 6) tune_impl<6, true>(w, a, rows, k, s);
+    else if (fmt == 7) tune_impl<7, true>(w, a, rows, k, s);
+}
+bool u4h_dense_tiled_gemm_f32(int fmt, const uint8_t * w, const void * aux, const __half * xh, float * y, int rows, int k, int ncols,
+                              cudaStream_t s, int ldy) {
+    switch (fmt) {
+        case 6: u4h_gemm_launch<6, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
+        case 7: u4h_gemm_launch<7, float, true>(w, aux, xh, y, rows, k, ncols, s, ldy); return true;
+        default: return false;
+    }
+}
+void u4h_dense_tiled_gemm(int fmt, const uint8_t * w, const void * aux, const __half * xh, __nv_bfloat16 * y, int rows, int k, int ncols,
+                          cudaStream_t s, int ldy) {
+    switch (fmt) {
+        case 6: u4h_gemm_launch<6, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        case 7: u4h_gemm_launch<7, __nv_bfloat16, true>(w, aux, xh, y, rows, k, ncols, s, ldy); break;
+        default: throw std::invalid_argument("u4h_dense_tiled_gemm: format without tiles");
+    }
+}
+void u4h_dense_tiled_dequant_h(int fmt, const uint8_t * w, const void * aux, __half * out, int rows, int k, cudaStream_t s) {
+    const int64_t ng = int64_t(rows) * k / 16;
+    const auto * r = static_cast<const uint8_t *>(aux);
+    if (fmt == 6) k5_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, r, out, ng, k, true);
+    else if (fmt == 7) k6_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, r, out, ng, k, true);
+    else throw std::invalid_argument("u4h_dense_tiled_dequant_h: format without tiles");
+}
+
 void udq_tune(int fmt, const uint8_t * w, const uint8_t * rec, int rows, int k, cudaStream_t s) {
     const auto * r = reinterpret_cast<const __half2 *>(rec);
     switch (fmt) {
@@ -1457,7 +1697,60 @@ void k3_tune(const uint8_t * w3, const uint8_t * kr, int rows, int k, cudaStream
     tune_impl<2>(w3, reinterpret_cast<const __half2 *>(kr), rows, k, s);
 }
 
+// i8h -> k3 (the 3-bit LM-head first pass): per 256 weights an FP16 d and 16 int8 sub-block scales (Q3_K's grid,
+// symmetric codes -4 .. 3 per 16 weights), round to nearest; codes packed in the k3 planes (see the Q3_K loader in q4.cpp).
+__global__ void k3_from_i8h_k(const int8_t * w8, const __half * sc, uint8_t * w3, uint8_t * kr, int64_t nblk) {
+    const int64_t b = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (b >= nblk) return;
+    float scl[16], dmax = 0.f;
+    for (int j = 0; j < 16; ++j) {
+        float lo = 0.f, hi = 0.f;
+        for (int i = 0; i < 16; ++i) {
+            const int e = j * 16 + i;
+            const float v = float(w8[b * 256 + e]) * __half2float(sc[b * 16 + e / 16]);
+            lo = fminf(lo, v), hi = fmaxf(hi, v);
+        }
+        scl[j] = fmaxf(hi / 3.f, -lo / 4.f);
+        dmax = fmaxf(dmax, scl[j]);
+    }
+    const __half hd = __float2half_rn(dmax / 31.f);
+    const float d = __half2float(hd);
+    uint8_t * o = w3 + b * 96;
+    uint8_t * r = kr + b * 20;
+    for (int i = 0; i < 96; ++i) o[i] = 0;
+    for (int j = 0; j < 16; ++j) {
+        const int sj = d > 0.f ? max(scl[j] > 0.f ? 1 : 0, min(31, __float2int_rn(scl[j] / d))) : 0;
+        r[(j / 2) * 2 + j % 2] = uint8_t(int8_t(sj));  // index (32-block % 8) * 2 + half == j
+        const float s = d * float(sj);
+        for (int i = 0; i < 16; ++i) {
+            const int e = j * 16 + i;
+            const float v = float(w8[b * 256 + e]) * __half2float(sc[b * 16 + e / 16]);
+            const int q = s > 0.f ? max(-4, min(3, __float2int_rn(v / s))) : 0;
+            const int code = q + 4;
+            uint8_t * ob = o + (e / 32) * 12;
+            const int g = (e % 32) / 16, ei = e % 16, u = ei / 4, jj = ei % 4;
+            ob[g * 4 + jj] |= uint8_t((code & 3) << (2 * u));
+            ob[8 + jj] |= uint8_t((code >> 2) << (u + 4 * g));
+        }
+    }
+    *reinterpret_cast<__half *>(r + 16) = hd;
+    r[18] = r[19] = 0;
+}
+
+void k3_from_i8h(const int8_t * w8, const __half * sc, uint8_t * w3, uint8_t * kr, int64_t n, cudaStream_t s) {
+    require_device_memory(w8, "k3_from_i8h int8 rows"); require_device_memory(sc, "k3_from_i8h scales");
+    const int64_t nblk = n / 256;
+    k3_from_i8h_k<<<unsigned((nblk + 127) / 128), 128, 0, s>>>(w8, sc, w3, kr, nblk);
+}
+
+void k3_matvec_ids(const uint8_t * w3, const uint8_t * kr, const uint32_t * rid, const __half * xh, float * y, int rows, int k,
+                   int ncols, cudaStream_t s) {
+    u4h_launch<float, 2>(w3, reinterpret_cast<const __half2 *>(kr), xh, y, rows, k, ncols, s, -1, rid);
+}
+
 void u4h_from_i8h(const int8_t * w8, const __half * sc, uint8_t * w4, __half2 * sm, int64_t n, cudaStream_t s) {
+    require_device_memory(w8, "u4h_from_i8h int8 rows"); require_device_memory(sc, "u4h_from_i8h scales");
+    require_device_memory(w4, "u4h_from_i8h 4-bit rows"); require_device_memory(sm, "u4h_from_i8h 4-bit scales");
     const int64_t nblk = n / 32;
     u4h_from_i8h_k<<<unsigned((nblk + 255) / 256), 256, 0, s>>>(w8, sc, w4, sm, nblk);
 }

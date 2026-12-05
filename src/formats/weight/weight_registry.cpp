@@ -41,12 +41,16 @@ namespace formats {  // built-in formats; a new format adds one declaration and 
 void register_tq3_4s();
 void register_q4();
 void register_tq4();
+void register_tqv12();
+void register_tqt();
+void register_fnt();
 void register_tq3();
 void register_i8h();
 void register_gsq_q2();
 void register_x3();
 void register_fp();
 void register_mxfp8();
+void register_fp8t();
 }
 
 namespace {
@@ -60,12 +64,16 @@ void builtins() {
         formats::register_tq3_4s();
         formats::register_q4();
         formats::register_tq4();
+        formats::register_tqv12();
+        formats::register_tqt();
+        formats::register_fnt();
         formats::register_tq3();
         formats::register_i8h();
         formats::register_gsq_q2();
         formats::register_x3();
         formats::register_fp();
         formats::register_mxfp8();
+        formats::register_fp8t();
     });
 }
 }  // namespace

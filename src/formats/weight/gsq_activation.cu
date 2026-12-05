@@ -1,5 +1,6 @@
 #include "gsq_activation.cuh"
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -39,7 +40,7 @@ template<int Block> __global__ void round_h(const float * x, __half * y) {
 }
 
 template<int Block> void launch(const float * x, __half * y, int64_t count, cudaStream_t stream) {
-    if (!x || !y || count < 0 || count % Block || count / Block > 65535)
+    if (!x || !y || count < 0 || count % Block || count / Block > std::numeric_limits<int>::max())
         throw std::invalid_argument("GSQ activation: invalid pointer or block count");
     if (count) round_h<Block><<<unsigned(count / Block), Block, 0, stream>>>(x, y);
 }

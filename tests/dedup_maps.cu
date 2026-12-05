@@ -2,8 +2,10 @@
 // of the split path: same groups in the same order, same slot, columns, inputs and outputs; the groups after them slot -1.
 #include "experts/moe_kernels.cuh"
 #include "formats/weight/quant_kernels.cuh"
+#include "models/qwen/qwen4exp/decode_rules.hpp"
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -48,6 +50,53 @@ int main() {
             if (g >= G) { same &= got[0] == -1; continue; }
             same &= got[0] == w[0] && got[1] == w[1];
             for (int c = 0; c < w[1]; ++c) same &= got[2 + c] == w[2 + c] && got[2 + DC + c] == w[2 + DC + c];
+        }
+        // the same maps from the routed ids alone, each token's last assignment taken as the extra (shared) expert:
+        // the ids as moe_extend_ids widens them are ids[] with that last column set to `extra`
+        if (topk >= 2) {
+            const int extra = experts - 1;
+            std::vector<int> routed(size_t(n) * (topk - 1)), wide(ids);
+            for (int t = 0; t < n; ++t) {
+                for (int q = 0; q < topk - 1; ++q) routed[size_t(t) * (topk - 1) + q] = ids[t * topk + q];
+                wide[t * topk + topk - 1] = extra;
+            }
+            int * d_r, * d_w, * d_gu2, * d_dn2;
+            check(cudaMalloc(&d_r, routed.size() * 4)); check(cudaMalloc(&d_w, A * 4));
+            check(cudaMalloc(&d_gu2, size_t(A) * DS * 4)); check(cudaMalloc(&d_dn2, size_t(A) * DS * 4));
+            check(cudaMemcpy(d_r, routed.data(), routed.size() * 4, cudaMemcpyHostToDevice));
+            check(cudaMemcpy(d_w, wide.data(), A * 4, cudaMemcpyHostToDevice));
+            tqllm_cuda::moe_dedup_maps(d_w, d_so, A, topk, nullptr, d_gu, d_dn, A, nullptr);
+            tqllm_cuda::moe_dedup_maps(d_r, d_so, A, topk, nullptr, d_gu2, d_dn2, A, nullptr, extra);
+            std::vector<int> a1(size_t(A) * DS), a2(a1.size()), b1(a1.size()), b2(a1.size());
+            check(cudaMemcpy(a1.data(), d_gu, a1.size() * 4, cudaMemcpyDeviceToHost)); check(cudaMemcpy(a2.data(), d_gu2, a2.size() * 4, cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(b1.data(), d_dn, b1.size() * 4, cudaMemcpyDeviceToHost)); check(cudaMemcpy(b2.data(), d_dn2, b2.size() * 4, cudaMemcpyDeviceToHost));
+            if (a1 != a2 || b1 != b2) { std::printf("FAIL extra expert: topk %d n %d skew %d\n", topk, n, skew); ok = false; }
+            cudaFree(d_r); cudaFree(d_w); cudaFree(d_gu2); cudaFree(d_dn2);
+        }
+        // --exact off tail skip on the device-map path (moe_tail_skip) = the split path's host rule (tail_skip_targets, then
+        // moe_skip_weights): a layer must give the same output whether or not its bank holds every expert (up to 11-29 the
+        // device-map path skipped nothing)
+        for (int r : {0, 3, tqllm::flashnext::kTailSkipRank}) {
+            std::vector<float> w(A); for (auto & x : w) x = float(rng() % 1000 + 1) / 1000.f;
+            const std::vector<int> routed(ids.begin(), ids.end());
+            const auto to = tqllm::flashnext::tail_skip_targets(routed, topk, r);
+            std::vector<int> want_ids(ids), mask(A, 0); std::vector<float> want_w(w);
+            for (int a = 0; a < A; ++a) if (to[a] >= 0) { want_ids[a] = to[a]; mask[a] = 1; }
+            int * d_m; float * d_w, * d_hw;
+            check(cudaMalloc(&d_m, A * 4)); check(cudaMalloc(&d_w, A * 4)); check(cudaMalloc(&d_hw, A * 4));
+            check(cudaMemcpy(d_m, mask.data(), A * 4, cudaMemcpyHostToDevice)); check(cudaMemcpy(d_hw, w.data(), A * 4, cudaMemcpyHostToDevice));
+            if (r > 0) tqllm_cuda::moe_skip_weights(d_hw, d_m, n, topk, tqllm::flashnext::kTailSkipRenorm, nullptr);
+            check(cudaMemcpy(want_w.data(), d_hw, A * 4, cudaMemcpyDeviceToHost));
+            bool skip_same = true;
+            for (int rep = 0; rep < 2; ++rep) {  // the same input twice: the same output
+                check(cudaMemcpy(d_ids, ids.data(), A * 4, cudaMemcpyHostToDevice)); check(cudaMemcpy(d_w, w.data(), A * 4, cudaMemcpyHostToDevice));
+                tqllm_cuda::moe_tail_skip(d_ids, d_w, n, topk, r, tqllm::flashnext::kTailSkipRenorm, nullptr);
+                std::vector<int> got_ids(A); std::vector<float> got_w(A);
+                check(cudaMemcpy(got_ids.data(), d_ids, A * 4, cudaMemcpyDeviceToHost)); check(cudaMemcpy(got_w.data(), d_w, A * 4, cudaMemcpyDeviceToHost));
+                skip_same &= got_ids == want_ids && std::memcmp(got_w.data(), want_w.data(), size_t(A) * 4) == 0;
+            }
+            if (!skip_same) { std::printf("FAIL tail skip on the device: topk %d n %d skew %d R %d\n", topk, n, skew, r); ok = false; }
+            cudaFree(d_m); cudaFree(d_w); cudaFree(d_hw);
         }
         if (!same) { std::printf("FAIL topk %d n %d skew %d (groups %d)\n", topk, n, skew, G); ok = false; }
         ++cases;

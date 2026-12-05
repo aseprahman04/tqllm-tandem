@@ -28,6 +28,7 @@ enum GgmlType : uint32_t {
     GGML_IQ4_XS = 23,
     GGML_IQ1_M = 29,
     GGML_BF16 = 30,
+    GGML_NVFP4 = 40,     // ggml NVFP4 per 64: 4 UE4M3 scales (one per 16), 32 B of E2M1 (low nibble = j, high = j + 8)
     GGML_TQ3_4S = 46,
     GGML_TQ4 = 300, GGML_TQ3 = 301,  // TQLLM-only ids
     GGML_TQMLX_TILED3 = 310, GGML_TQMLX_TILED4 = 311, GGML_TQMLX_MMA8_3 = 312, GGML_TQMLX_MMA8_4 = 313,  // tq_mlx kernel-ready layouts
@@ -35,9 +36,31 @@ enum GgmlType : uint32_t {
     GGML_GSQ_Q2_0 = 302,  // explicit GSQ-RCO dialect: external id42, not fork Q1_0
     GGML_I16 = 25,        // EXL3 trellis words, 1 elem / 2 B
     GGML_NVFP4G = 323,    // NVFP4 (modelopt) per 128 weights: F32 global (weight_scale_2), 8 E4M3 group scales, 64 B E2M1 (low = even)
+    GGML_FP8T = 324,      // FP8 E4M3 per 128 weights: the matrix's F32 scale (modelopt weight_scale), then 128 E4M3 bytes
     GGML_MXFP8 = 321,     // OCP MXFP8: per row cols E4M3, then the row's cols / 32 E8M0 scales (32 weights in 33 B)
     GGML_X3 = 320,        // X3 (EXL3 mul1 trellis): X3Record row groups of trellis / suh / svh (303 / 304 are TQ4S / TQ3S)
+    GGML_TQV12 = 305,     // TQV-12 (rotated 4-D vector codebook, 66 B per 128, docs/reference/formats.md); valid only with the
+                          // key tqllm.tqv.codebook = "tqv12-v1" (gguf_open_shard)
+    // TQT (tail-biting bitshift-trellis code c2, 66 B per 128, docs/reference/formats.md): file type 306, only together with
+    // the key tqllm.tqt.code = "tqt-c2-v1" (gguf_open_shard refuses 306 without it and any other code tag).
+    GGML_TQT = 306,
+    // TQT2 (the 2-bit trellis code tqt2-c1-v1, 34 B per 128: FP16 scale + 32 stream bytes, tools/convert/inkling2/tqt2.py): file type 307,
+    // only together with the key tqllm.tqt2.code = "tqt2-c1-v1"; read by the Inkling expert loader.
+    GGML_TQT2 = 307,
+    // TQT3 (the 3-bit trellis code tqt3-c1-v1, 50 B per 128: FP16 scale + 48 stream bytes, tools/convert/inkling2/tqt3.py): file type 308,
+    // only together with the key tqllm.tqt3.code = "tqt3-c1-v1"; read by the Inkling expert loader.
+    GGML_TQT3 = 308,
+    // FNT-k (k = 4..7 stream bits per weight pair; tail-biting bitshift trellis, 16-bit window, code c2, 128-block
+    // Hadamard basis, one FP16 scale per 640 weights; docs/reference/formats.md "FNT"): 640 weights = FP16 scale + 5 x k * 8
+    // stream bytes. Only together with the key tqllm.fnt.code = "fnt-c2w16-v1".
+    GGML_FNT4 = 330, GGML_FNT5 = 331, GGML_FNT6 = 332, GGML_FNT7 = 333,
+    // FNT-kX: the same streams and scales in a basis that also mixes the 5 blocks of each 640-group (5-point Hartley
+    // transform after the 128-block Hadamard; docs/reference/formats.md "FNT"), same code tag
+    GGML_FNT4X = 338, GGML_FNT5X = 339, GGML_FNT6X = 340, GGML_FNT7X = 341,
 };
+inline bool gguf_fnt_mix(uint32_t t) { return t >= GGML_FNT4X && t <= GGML_FNT7X; }
+inline bool gguf_is_fnt(uint32_t t) { return (t >= GGML_FNT4 && t <= GGML_FNT7) || gguf_fnt_mix(t); }
+inline int gguf_fnt_kb(uint32_t t) { return int(t - (gguf_fnt_mix(t) ? GGML_FNT4X : GGML_FNT4)) + 4; }
 
 
 struct GgufTensor {
