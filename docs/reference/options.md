@@ -135,8 +135,8 @@ positions to host memory, and time to first token at 128K rises from 134 s to 16
 
 | Option | Default | What it does |
 |---|---|---|
-| `-md FILE` | | DFlash2 drafter GGUF (exact: the output equals decoding without it) |
-| `--draft-vocab FILE` | | the drafter's token list (65,536 ids) |
+| `-md FILE` | | DFlash2 drafter GGUF for supported dense models (exact: the output equals decoding without it). For Qwen4 this selects a separate native MTP block. A Qwen4 checkpoint containing its MTP block needs no additional file. |
+| `--draft-vocab FILE` | | the drafter's token list (65,536 IDs for the dense DFlash2 profile). Qwen4 native MTP accepts a text file with header `llama-mtp-vocab-v1 V K` followed by K distinct token IDs from the V-token target vocabulary. The target still verifies against its full vocabulary. |
 | `--draft-max N` (`--draft N`) | 7 | drafted tokens per step (1-15); hybrid Qwen3.5 / 3.8 models verify at most 8 columns, so 7 is the effective maximum there. MiniMax with its DSpark drafter: unset, the length follows the measured acceptance (1 to the drafter's block of 7); set, it is fixed |
 | `--no-tree` | tree on | verify a single draft chain instead of a token tree |
 | `--draft-window N` | GGUF value | drafter attention window over the context (0 = whole context) |

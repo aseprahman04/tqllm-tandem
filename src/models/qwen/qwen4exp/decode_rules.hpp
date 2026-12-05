@@ -596,6 +596,12 @@ inline std::vector<int> copy_draft(const std::vector<int> & ctx, const std::vect
     return {};
 }
 
+// An MTP GGUF that repeats a trunk tensor outside its MTP block (llama.cpp's Qwen4 MTP file carries token_embd / output
+// copies): the trunk's copy serves when type and shape agree; a differing copy is an error (which would the MTP use?).
+inline bool mtp_copy_of_trunk(uint32_t trunk_type, const std::vector<uint64_t> & trunk_ne, uint32_t mtp_type, const std::vector<uint64_t> & mtp_ne) {
+    return trunk_type == mtp_type && trunk_ne == mtp_ne;
+}
+
 // Rows a decode layer call may have for the CPU expert pool to serve its misses (its pinned input / output buffers).
 constexpr int kCpuPoolRows = 4;
 // Discrete cards (--exact off, miss-driven pool): any decode block up to batch_drafts' max_rows, so batched np > 1 steps

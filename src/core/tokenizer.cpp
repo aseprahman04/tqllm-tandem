@@ -51,6 +51,7 @@ int code_to_byte(uint32_t cp) {
 }
 
 void Tokenizer::load(const std::string & path) {
+    ignore_merges_ = false;
     cache_ = std::make_shared<PieceCache>();
     if (hf_folder(path)) { load_gguf(path); return; }  // gguf_open() presents the folder's tokenizer.json as GGUF keys
     std::ifstream in(path, std::ios::binary);
@@ -109,6 +110,7 @@ void Tokenizer::load_gguf(const std::string & path) {
     if (g.has("tokenizer.ggml.eom_token_id")) eom_id_ = uint32_t(g.num("tokenizer.ggml.eom_token_id"));
     unicode_ranges_.assign(std::begin(ranges), std::end(ranges));
     marks_in_letters_ = pre == "qwen35" || pre == "qwen4";
+    ignore_merges_ = pre == "qwen4";
     o200k_ = pre == "minimax-m3";
     digits3_ = pre == "glm4";
     static const std::tuple<uint32_t, uint32_t, uint8_t> cases[] = {
@@ -262,6 +264,14 @@ std::vector<uint32_t> Tokenizer::encode_piece(const std::string & piece, std::ve
 std::vector<uint32_t> Tokenizer::merge_piece(const std::string & piece, std::vector<uint32_t> * lens) const {
     struct Sym { std::string s; int prev, next; uint32_t ver; };
     const int n = int(piece.size());
+    if (ignore_merges_ && n) {  // the whole pre-token is a piece: no merges (tiktoken / HF ignore_merges)
+        std::string whole;
+        for (unsigned char ch : piece) append_utf8(whole, byte_to_code(ch));
+        if (const auto it = piece_to_id_.find(whole); it != piece_to_id_.end()) {
+            if (lens) lens->push_back(uint32_t(n));
+            return {it->second};
+        }
+    }
     std::vector<Sym> sy(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) { append_utf8(sy[i].s, byte_to_code(static_cast<unsigned char>(piece[i]))); sy[i].prev = i - 1; sy[i].next = i + 1 < n ? i + 1 : -1; sy[i].ver = 0; }
     struct Cand { uint32_t rank; int at; uint32_t vl, vr; };

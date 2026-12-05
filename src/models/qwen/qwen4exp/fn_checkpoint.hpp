@@ -52,6 +52,7 @@ public:
 class Checkpoint {
     std::vector<std::unique_ptr<MappedGguf>> files_;
     std::map<std::string, size_t> owners_;
+    std::vector<int> draft_ids_;
 public:
     // after the experts are in pinned memory: drop the trunk expert pages, keep every tensor read per token cached
     // the same, for one layer's trunk experts (build_packed drops each layer once it is copied)
@@ -174,7 +175,20 @@ public:
     bool f32_q6_projection = false;
     bool f32_expert_output = false;
     int trace_layer = 0;
-    Checkpoint(int argc, char ** argv) {
+    void split_projections(MappedGguf & file) const {
+        for (int layer = 0; layer <= config.layers; ++layer) {
+            const auto prefix = "blk." + std::to_string(layer) + ".";
+            const uint64_t value_width = uint64_t(value_heads) * state_dim;
+            file.split_projection(prefix, "attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight",
+                                   config.hidden, 2 * uint64_t(key_heads) * state_dim + value_width, value_width);
+            file.split_projection(prefix, "ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight",
+                                   config.hidden, value_heads, value_heads);
+            for (const char * hc : {"hc_attn_", "hc_ffn_"})
+                file.split_projection(prefix + hc, "down_inject.weight", "down.weight", "inject.weight",
+                                       uint64_t(config.hidden) * config.hc, config.hc_low_rank, config.hc);
+        }
+    }
+    Checkpoint(int argc, char ** argv, const std::string & draft_path = {}) {
         std::set<int> parts; int expected = 0;
         GgufDialect dialect = GgufDialect::Native;
         for (int i = 2; i < argc; ++i) if (std::string(argv[i]) == "--gsq-rco") dialect = GgufDialect::GsqRco;
@@ -210,19 +224,8 @@ public:
                 attention_dim = int(metadata.num("qwen4exp.attention.key_length"));
                 rotary = int(metadata.num("qwen4exp.rope.dimension_count"));
                 theta = float(metadata.num("qwen4exp.rope.freq_base"));
-                has_mtp = metadata.num("qwen4exp.nextn_predict_layers", 0) == 1;
             } else if (metadata.has("general.architecture")) require(qwen4exp_config(metadata) == config, "shard architecture differs");
-            for (int layer = 0; layer <= config.layers; ++layer) {
-                const auto prefix = "blk." + std::to_string(layer) + ".";
-                const uint64_t value_width = uint64_t(value_heads) * state_dim;
-                file->split_projection(prefix, "attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight",
-                                       config.hidden, 2 * uint64_t(key_heads) * state_dim + value_width, value_width);
-                file->split_projection(prefix, "ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight",
-                                       config.hidden, value_heads, value_heads);
-                for (const char * hc : {"hc_attn_", "hc_ffn_"})
-                    file->split_projection(prefix + hc, "down_inject.weight", "down.weight", "inject.weight",
-                                           uint64_t(config.hidden) * config.hc, config.hc_low_rank, config.hc);
-            }
+            split_projections(*file);
             require(metadata.num("split.count", 1) == expected, "shard count differs");
             const int part = int(metadata.num("split.no", 0));
             require(part >= 0 && part < expected && parts.insert(part).second, "invalid shard ID");
@@ -235,15 +238,46 @@ public:
             files_.push_back(std::move(file));
         }
         require(int(files_.size()) == expected && std::isfinite(epsilon) && epsilon > 0., "incomplete shards or invalid norm epsilon");
+        if (owners_.count("blk." + std::to_string(config.layers) + ".ffn_gate_inp.weight")) has_mtp = true;
         for (auto & m : mtp_files_) {
+            split_projections(*m);
             const std::string mtp_prefix = "blk." + std::to_string(config.layers) + ".";
             for (const auto & [name, tensor] : m->file().tensors) {
                 if (m->folder() && name.rfind(mtp_prefix, 0) != 0) continue;  // a folder as --mtp: only its MTP block
+                if (const auto it = owners_.find(name); it != owners_.end() && name.rfind(mtp_prefix, 0) == 0) {
+                    it->second = files_.size();  // a trunk that carries the MTP block too (llama.cpp block_count): --mtp's copy wins
+                    continue;
+                }
+                if (const auto it = owners_.find(name); it != owners_.end()) {
+                    const auto & trunk = files_[it->second]->file().tensors.at(name);
+                    require(tqllm::flashnext::mtp_copy_of_trunk(trunk.type, trunk.ne, tensor.type, tensor.ne),
+                            "MTP file's copy of " + name + " differs from the trunk's");
+                    continue;  // the trunk's copy serves
+                }
                 require(owners_.emplace(name, files_.size()).second, "duplicate tensor " + name);
             }
             files_.push_back(std::move(m)); has_mtp = true;
         }
         mtp_files_.clear();
+        const char * legacy = std::getenv("TQFN_DRAFT_VOCAB");
+        const std::string path = draft_path.empty() && legacy ? legacy : draft_path;
+        if (!path.empty()) {
+            const auto & head = file("output.weight").file().tensors.at("output.weight");
+            const size_t vocab = head.ne.at(1);
+            std::ifstream input(path);
+            std::string magic;
+            size_t declared = 0, count = 0;
+            require(bool(input >> magic >> declared >> count) && magic == "llama-mtp-vocab-v1" &&
+                    declared == vocab && count > 0 && count <= vocab, "invalid MTP draft vocabulary: " + path);
+            std::vector<bool> seen(vocab);
+            draft_ids_.resize(count);
+            for (int & id : draft_ids_) {
+                require(bool(input >> id) && id >= 0 && size_t(id) < vocab && !seen[size_t(id)],
+                        "invalid or duplicate MTP vocabulary id: " + path);
+                seen[size_t(id)] = true;
+            }
+            std::fprintf(stderr, "tqllm: MTP draft head: %zu of %zu vocabulary rows (%s)\n", count, vocab, path.c_str());
+        }
     }
     // --exact off: the BF16 hyper-connection mixers' down / up (1.26 of ~4.9 GB a decode step reads) requantised to Q8_0 in
     // memory (llama.cpp's Q8_0 rounding of the same BF16 values); they then take the quantised
@@ -560,19 +594,7 @@ public:
     }
     // Draft-only head over a token subset (TQFN_DRAFT_VOCAB = "llama-mtp-vocab-v1 V K" header + K ids): the MTP draft
     // argmax reads K rows instead of the full vocabulary. Verification keeps the full head, so output is unchanged.
-    const std::vector<int> * draft_vocab() const {
-        static std::vector<int> ids; static bool tried = false;
-        if (!tried) {
-            tried = true;
-            if (const char * path = std::getenv("TQFN_DRAFT_VOCAB")) {
-                std::ifstream in(path); std::string magic; size_t V = 0, K = 0; in >> magic >> V >> K;
-                require(magic == "llama-mtp-vocab-v1" && K > 0, std::string("bad draft vocabulary file ") + path);
-                ids.resize(K); for (auto & v : ids) in >> v;
-                require(bool(in), "draft vocabulary file truncated");
-            }
-        }
-        return ids.empty() ? nullptr : &ids;
-    }
+    const std::vector<int> * draft_vocab() const { return draft_ids_.empty() ? nullptr : &draft_ids_; }
     // conf (optional): the draft's top softmax probability over the draft vocabulary (FnConfig::draft_tau)
     int draft_head_argmax_device(const float * rows, int count, float * conf = nullptr) const {
         const auto * ids = draft_vocab();

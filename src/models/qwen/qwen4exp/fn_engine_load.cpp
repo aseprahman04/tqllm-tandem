@@ -3,6 +3,7 @@
 #include <cstdint>
 // Flash-Next engine load: manifest, checkpoint and expert caches, warm-up, expert slots and the context fit.
 #include <fstream>
+#include <regex>
 #include <iterator>
 #include "debug.hpp"
 #include "device_free.hpp"
@@ -51,57 +52,85 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // expert resident (slots = 512, a GB10) no layer runs short of slots: up to 32, the batched kernels' sequence limit
     // (GdnSeqs / AttnSeqs / QsaBlockJobs kMax); checked once the manifest is read
     require(nslots <= 32, "Flash-Next serves up to --np 32");
-    auto & f = f_; std::ifstream in(manifest); require(bool(in), "cannot open Flash-Next manifest " + manifest);
-    const auto dir = std::filesystem::path(manifest).parent_path();
-    auto resolve = [&](const std::string & v) { return std::filesystem::path(v).is_absolute() ? v : (dir / v).string(); };
+    auto & f = f_;
+    const bool is_gguf = std::filesystem::path(manifest).extension() == ".gguf";
     bool slots_given = false;
-    for (std::string line; std::getline(in, line);) {
-        if (line.empty() || line[0] == '#') continue;
-        const auto eq = line.find('='); require(eq != std::string::npos, "manifest line without '=': " + line);
-        const auto k = line.substr(0, eq), v = line.substr(eq + 1);
-        if (k == "gguf") f.ggufs.push_back(resolve(v)); else if (k == "mtp") f.mtp = resolve(v);
-        else if (k == "dflash") f.dflash = resolve(v);
-        else if (k == "hot_map") f.hot_map_path = resolve(v);
-        else if (k == "cold_verify") { require(v=="fnv" || v=="xxh64", "invalid cold_verify mode"); f.cold_fast=v=="xxh64"; }
-        else if (k == "cold_store") f.cold_store_path = resolve(v);
-        else if (k == "cold_readers") {
-            size_t pos=0; f.cold_readers=std::stoi(v,&pos);
-            require(pos==v.size() && f.cold_readers>=0 && f.cold_readers<=8,"cold_readers requires0..8");
+    if (is_gguf) {
+        const tqllm::GgufFile g = tqllm::gguf_open_shard(manifest);
+        const uint64_t count = uint64_t(g.num("split.count", 1));
+        if (count <= 1) {
+            f.ggufs.push_back(manifest);
+        } else {
+            static const std::regex shard_re(R"((.*)-(\d+)-of-(\d+)\.gguf$)");
+            std::smatch m;
+            require(std::regex_match(manifest, m, shard_re) && std::stoull(m[3].str()) == count,
+                    "split GGUF " + manifest + ": expected a name ending -NNNNN-of-" + std::to_string(count) + ".gguf");
+            const int width = int(m[2].length());
+            for (uint64_t i = 0; i < count; ++i) {
+                char num[32];
+                std::snprintf(num, sizeof num, "%0*llu", width, static_cast<unsigned long long>(i + 1));
+                f.ggufs.push_back(m[1].str() + "-" + num + "-of-" + m[3].str() + ".gguf");
+            }
         }
-        else if(k=="cold_prefetch_k") {
-            size_t pos=0;f.cold_prefetch_k=std::stoi(v,&pos);
-            require(pos==v.size() && f.cold_prefetch_k>=0 && f.cold_prefetch_k<=8,"cold_prefetch_k requires0..8");
+        slots_given = true; f.slots_auto = true; f.slots = kAutoStartSlots;
+    } else {
+        std::ifstream in(manifest); require(bool(in), "cannot open Flash-Next manifest " + manifest);
+        const auto dir = std::filesystem::path(manifest).parent_path();
+        auto resolve = [&](const std::string & v) { return std::filesystem::path(v).is_absolute() ? v : (dir / v).string(); };
+        for (std::string line; std::getline(in, line);) {
+            if (line.empty() || line[0] == '#') continue;
+            const auto eq = line.find('='); require(eq != std::string::npos, "manifest line without '=': " + line);
+            const auto k = line.substr(0, eq), v = line.substr(eq + 1);
+            if (k == "gguf") f.ggufs.push_back(resolve(v)); else if (k == "mtp") f.mtp = resolve(v);
+            else if (k == "ple_io") {
+                require(v == "auto" || v == "ssd", "ple_io must be auto or ssd");
+                f.ple_ssd = v == "ssd";
+            }
+            else if (k == "dflash") f.dflash = resolve(v);
+            else if (k == "hot_map") f.hot_map_path = resolve(v);
+            else if (k == "cold_verify") { require(v=="fnv" || v=="xxh64", "invalid cold_verify mode"); f.cold_fast=v=="xxh64"; }
+            else if (k == "cold_store") f.cold_store_path = resolve(v);
+            else if (k == "cold_readers") {
+                size_t pos=0; f.cold_readers=std::stoi(v,&pos);
+                require(pos==v.size() && f.cold_readers>=0 && f.cold_readers<=8,"cold_readers requires0..8");
+            }
+            else if(k=="cold_prefetch_k") {
+                size_t pos=0;f.cold_prefetch_k=std::stoi(v,&pos);
+                require(pos==v.size() && f.cold_prefetch_k>=0 && f.cold_prefetch_k<=8,"cold_prefetch_k requires0..8");
+            }
+            else if(k=="cold_streaming") {
+                require(v=="0" || v=="1","cold_streaming requires0 or1");f.cold_streaming=v=="1";
+            }
+            else if(k=="cold_overlap") {
+                size_t pos=0;f.cold_overlap=std::stoi(v,&pos);
+                require(pos==v.size() && f.cold_overlap>=0 && f.cold_overlap<=2,"cold_overlap requires0..2");
+            }
+            else if(k=="cold_mmap") {
+                require(v=="0" || v=="1","cold_mmap requires0 or1");f.cold_mmap=v=="1";
+            }
+            else if(k=="cold_reclaim_hot") {
+                require(v=="0" || v=="1","cold_reclaim_hot requires0 or1");f.cold_reclaim_hot=v=="1";
+            }
+            else if (k == "cold_host_mb") {
+                size_t pos=0;const int mb=std::stoi(v,&pos);
+                require(pos==v.size() && mb>=0 && mb<=65536,"cold_host_mb requires0..65536");
+                f.cold_host.set_capacity(size_t(mb)<<20);
+            }
+            else if (k == "hot_slots") {
+                size_t pos = 0; f.hot_slots = std::stoi(v, &pos);
+                require(pos == v.size() && f.hot_slots >= 1 && f.hot_slots <= 512, "hot_slots requires1..512");
+            }
+            else if (k == "cold_slots") f.cold_slots = std::stoi(v);
+            else if (k == "experts") f.experts = resolve(v); else if (k == "draft_vocab") f.draft_vocab = resolve(v);
+            else if (k == "layer_slots") f.layer_slots = v;
+            else if (k == "slots") { slots_given = true; f.slots_auto = v == "auto"; f.slots = f.slots_auto ? kAutoStartSlots : std::stoi(v); } else if (k == "budget_gb") f.budget_gb = std::stod(v);
+            else if (k == "drafts") f.drafts = std::stoi(v); else if (k == "chunk") f.chunk = std::stoi(v);
+            else if (k == "gsq_rco") f.gsq_rco = v != "0";
+            else throw std::runtime_error("unknown Flash-Next manifest key " + k);
         }
-        else if(k=="cold_streaming") {
-            require(v=="0" || v=="1","cold_streaming requires0 or1");f.cold_streaming=v=="1";
-        }
-        else if(k=="cold_overlap") {
-            size_t pos=0;f.cold_overlap=std::stoi(v,&pos);
-            require(pos==v.size() && f.cold_overlap>=0 && f.cold_overlap<=2,"cold_overlap requires0..2");
-        }
-        else if(k=="cold_mmap") {
-            require(v=="0" || v=="1","cold_mmap requires0 or1");f.cold_mmap=v=="1";
-        }
-        else if(k=="cold_reclaim_hot") {
-            require(v=="0" || v=="1","cold_reclaim_hot requires0 or1");f.cold_reclaim_hot=v=="1";
-        }
-        else if (k == "cold_host_mb") {
-            size_t pos=0;const int mb=std::stoi(v,&pos);
-            require(pos==v.size() && mb>=0 && mb<=65536,"cold_host_mb requires0..65536");
-            f.cold_host.set_capacity(size_t(mb)<<20);
-        }
-        else if (k == "hot_slots") {
-            size_t pos = 0; f.hot_slots = std::stoi(v, &pos);
-            require(pos == v.size() && f.hot_slots >= 1 && f.hot_slots <= 512, "hot_slots requires1..512");
-        }
-        else if (k == "cold_slots") f.cold_slots = std::stoi(v);
-        else if (k == "experts") f.experts = resolve(v); else if (k == "draft_vocab") f.draft_vocab = resolve(v);
-        else if (k == "layer_slots") f.layer_slots = v;
-        else if (k == "slots") { slots_given = true; f.slots_auto = v == "auto"; f.slots = f.slots_auto ? kAutoStartSlots : std::stoi(v); } else if (k == "budget_gb") f.budget_gb = std::stod(v);
-        else if (k == "drafts") f.drafts = std::stoi(v); else if (k == "chunk") f.chunk = std::stoi(v);
-        else if (k == "gsq_rco") f.gsq_rco = v != "0";
-        else throw std::runtime_error("unknown Flash-Next manifest key " + k);
     }
+    if (!options.draft_model.empty()) f.mtp = options.draft_model;
+    if (!options.draft_vocab.empty()) f.draft_vocab = options.draft_vocab;
     require(f.cold_store_path.empty() || !f.hot_map_path.empty(), "cold_store requires hot_map");
     require(!f.hot_slots || !f.hot_map_path.empty(), "hot_slots requires hot_map");
     require(!f.cold_streaming || (f.cold_mmap && f.cold_readers>=2),"cold_streaming requires cold_mmap and at least2 cold_readers");
@@ -112,7 +141,6 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     require(!f.ggufs.empty(), "manifest needs a gguf line");
     if (!slots_given) { f.slots_auto = true; f.slots = kAutoStartSlots; }  // sized from the device at start-up
     f.chunk = prefill_chunk(options.tune.chunk, f.chunk);  // --prefill-chunk (16384) over the manifest, also when it has none
-    if (!f.draft_vocab.empty()) setenv("TQFN_DRAFT_VOCAB", f.draft_vocab.c_str(), 1);
     { cudaMemPool_t pool; ck(cudaDeviceGetDefaultMemPool(&pool, 0)); uint64_t keep = UINT64_MAX;
       ck(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &keep)); }
     // per-step temporaries grow with the prefill chunk (one layer at a time in prefill: measured 117 MB at chunk 16-64, 245 MB at 256; decode verify steps keep one span); TQFN_ARENA_MB overrides
@@ -140,7 +168,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     if (f.gsq_rco) f.arg_store.push_back("--gsq-rco");
     for (auto & a : f.arg_store) f.argv.push_back(a.data());
     f.fixtures = std::make_unique<Fixtures>();
-    f.cp = std::make_unique<Checkpoint>(int(f.argv.size()), f.argv.data()); require(f.cp->has_mtp, "Flash-Next needs embedded MTP or an mtp file");
+    f.cp = std::make_unique<Checkpoint>(int(f.argv.size()), f.argv.data(), f.draft_vocab); require(f.cp->has_mtp, "Flash-Next needs embedded MTP or an mtp file");
     if (const char *mode = std::getenv("TQFN_Q8_REFERENCE"); mode && std::string(mode) == "1")
         f.cp->cpu_q8_projection = true;
     f.cp->resident = true; f.cp->reclaim_expert_pages=f.cold_reclaim_hot; f.cp->run = options;
@@ -502,11 +530,13 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     f.cache->set_prepacked([pk](int layer, int id) -> const char * { return pk->has(layer) ? pk->at(layer, id) : nullptr; }, true);
     }
     // RAM still available now (after the pinned pack, cgroup-aware): whether the per-layer embedding can stay cached
+    if (f.ple_ssd && run.owns_ple(c))
+        std::fprintf(stderr, "tqllm: PLE uses file-backed rows on demand; full-table warm-up disabled\n");
     const auto ple_available = [] { std::ifstream mi("/proc/meminfo"); const std::string t((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
                                     return double(tqllm::host_available_bytes(t)); };
     {   // the per-layer token embedding is read at every token: cold pages cost each new token a disk wait (decode_rules.hpp)
         const auto t0 = std::chrono::steady_clock::now();
-        if (const size_t n = checkpoint.warm_tensors(8, run.owns_ple(c) ? host_ram : 0., ple_available()))
+        if (const size_t n = checkpoint.warm_tensors(8, !f.ple_ssd && run.owns_ple(c) ? host_ram : 0., ple_available()))
             std::fprintf(stderr, "tqllm: per-layer token embedding cached: %.1f GB in %.0f s\n", n / 1e9,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
@@ -803,7 +833,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         // is in a bank its file pages are dropped, and the embedding is read in again
         if (f.slots >= c.experts) checkpoint.release_expert_pages();
         const auto t0 = std::chrono::steady_clock::now();
-        if (const size_t n = checkpoint.warm_tensors(8, run.owns_ple(c) ? host_ram : 0., ple_available()))
+        if (const size_t n = checkpoint.warm_tensors(8, !f.ple_ssd && run.owns_ple(c) ? host_ram : 0., ple_available()))
             std::fprintf(stderr, "tqllm: per-layer token embedding cached again after the banks: %.1f GB in %.0f s\n", n / 1e9,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }

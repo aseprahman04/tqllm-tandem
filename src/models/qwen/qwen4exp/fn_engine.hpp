@@ -3,6 +3,7 @@
 //   gguf=<shard> (one line per shard, in order), mtp=<MTP gguf>, experts=<packed experts>, draft_vocab=<file>,
 //   optional overrides: slots=N|auto (default auto: sized from the device), budget_gb (fixed slots only), drafts=3,
 //   chunk (--prefill-chunk wins), gsq_rco=1, layer_slots=<per-layer routing plan, scaled to the slots>
+//   ple_io=ssd keeps PLE rows file-backed and skips full-table warm-up (default auto).
 // Pilot only: hot_map=<int32 map>, cold_slots=16, cold_host_mb=3072, cold_readers=0; no packed bank or pruning.
 // One slot, greedy MTP speculative decoding (exact: tokens identical to plain greedy). A fresh DecodeModel per request
 // resets the recurrent, PLE, attention and MTP state (--prompt-cache on: kept, see SlotState::snap_); the
@@ -24,6 +25,7 @@ namespace tqllm::flashnext {
 using ColdFetchQueue=ExpertFetchQueue<std::array<ExpertPayload,3>>;
 struct FnServe {
     std::vector<std::string> ggufs; std::string mtp, experts, draft_vocab, hot_map_path, cold_store_path;
+    bool ple_ssd = false;  // ple_io=ssd keeps the PLE file-backed on hosts where the full table would fit.
     std::string dflash;  // manifest dflash=: the DFlash2 drafter GGUF (one sequence drafts with it; several use MTP)
     std::unique_ptr<tqllm::Dflash2Drafter> drafter; std::unique_ptr<Device<__nv_bfloat16>> dfl_feat; size_t dfl_feat_rows = 0;
     std::string layer_slots;  // manifest layer_slots=: per-layer expert slots when no experts file carries a .slots plan

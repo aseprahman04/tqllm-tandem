@@ -24,6 +24,11 @@ int main() {
               "split: every rank takes the smallest bank over all ranks, in any rank order");
         check(split_batch_drafts(8, 4, 10, {150}, 512) == batch_drafts(8, 4, 10, 150, 512), "one rank: as batch_drafts");
     }
+    {  // an MTP GGUF's copies of trunk tensors (Qwen4: token_embd / output): skipped when identical, refused when they differ
+        check(mtp_copy_of_trunk(30, {2048, 248320}, 30, {2048, 248320}), "mtp copy: same type and shape -> the trunk's serves");
+        check(!mtp_copy_of_trunk(30, {2048, 248320}, 8, {2048, 248320}), "mtp copy: another type is refused");
+        check(!mtp_copy_of_trunk(30, {2048, 248320}, 30, {2048, 1000}), "mtp copy: another shape is refused");
+    }
     {  // --split layer admission: rank 1 short of K/V memory while rank 0 has room (11-30) -> every rank refuses
         check(!split_admit({1, 0}) && !split_admit({0, 1}), "split: refused on every rank when any rank has no room");
         check(split_admit({1, 1}) && split_admit({1}) && !split_admit({0}), "split: admitted when every rank has room; one rank as before");
